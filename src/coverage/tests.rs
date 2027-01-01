@@ -642,12 +642,7 @@ async fn old_report_preserves_commands_but_cannot_set_a_new_order() -> Result<()
     drop(held_apply);
 
     let draft = json!({"report":"old","gap":0,"pgn":"1. e4 e5 2. Nf3"});
-    let preview = crate::http_analysis::preview_gap_edit(
-        State(axum::extract::FromRef::from_ref(&app)),
-        Json(serde_json::from_value(draft.clone())?),
-    )
-    .await
-    .map_err(|error| error.0)?;
+    let preview = crate::http_analysis::post_gap_preview(&app, &draft, &Default::default()).await?;
     let save = json!({"draft":draft,"command":preview["command"],"dataset":dataset});
     let submit = || {
         crate::http_analysis::save_gap(

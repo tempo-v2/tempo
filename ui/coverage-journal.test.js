@@ -258,6 +258,28 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await publishDraft(draftWithPgn);
     assert.equal(document.querySelector("textarea")?.value || document.querySelector("textarea")?.defaultValue || document.querySelector("textarea")?.textContent, "1. e4 c5 2. c3");
 
+    const peer = new BroadcastChannel("tempo-opening-disclosure");
+    const observed = new BroadcastChannel("tempo-opening-disclosure");
+    try {
+      const recheck = Promise.withResolvers();
+      heldBoardPage = recheck.promise;
+      await act(async () => {
+        const hint = new Promise(resolve => { observed.onmessage = resolve; });
+        peer.postMessage(null);
+        await hint;
+      });
+      assert.ok(!lichess(), "a peer issuance retires export before the refreshed disclosure basis arrives");
+      assert.ok(!document.querySelector("textarea"), "withhold the selected draft while checking");
+      assert.equal(values.get(journal + ":B"), draftWithPgn);
+      await act(async () => {
+        heldBoardPage = null;
+        recheck.resolve(Response.json({ id: "b-report", dataset, withheld: true }));
+      });
+      assert.ok(!lichess());
+      await click("Reload gaps");
+      assert.ok(lichess(), "independently authorized page restores export");
+    } finally { peer.close(); observed.close(); }
+
     let releaseBoardPage;
     heldBoardPage = new Promise(resolve => { releaseBoardPage = resolve; });
     await act(async () => {
@@ -2059,13 +2081,15 @@ for (const linked of [false, true]) test(`scoped Coverage (${linked ? "linked va
     assert.equal(scans.length, 1);
     await playAndSave("exd5");
     await wait(() => document.body.textContent.includes("Gap 4 of 4") && button("Show all legal moves"), "another gap while refresh is held");
-    assert.equal(scans.length, 2);
+    assert.equal(scans.length, 1, "an aborted scan still owns its physical slot");
     assert.deepEqual(saves.map(save => address(save).gap), [0, 2]);
+    await act(async () => scans[0].finish());
+    assert.equal(scans.length, 2, "admit the latest refresh after the stale delivery settles");
     assert.deepEqual(scans[1].input, { ...scopedPage(gaps).scan, dataset: "B" });
     await click("Show all legal moves");
     await act(async () => document.querySelector('.analysis-move-row[data-san="d4"]').click());
     assert.match(document.body.textContent, /1 added plies.*d4/);
-    await act(async () => { scans[0].finish(); scans[1].finish(); refreshed = true; });
+    await act(async () => { scans[1].finish(); refreshed = true; });
     await wait(() => refreshed && !document.body.textContent.includes("Refreshing the repertoire scan"), "background result");
     assert.match(document.body.textContent, /Gap 4 of 4/);
     assert.match(document.body.textContent, /1 added plies.*d4/);

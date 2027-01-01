@@ -1,3 +1,5 @@
+import { discardBody, fetchResponse } from "./view_lifetime.js";
+
 const preferenceKey = "tempo-v2-board-sounds";
 const cueNames = ["move-self", "move-opponent", "capture", "check", "castle", "promote", "illegal"];
 const maxCueDelayMs = 100;
@@ -29,8 +31,13 @@ export function createBoardSounds() {
     if (!enabled) return;
     for (const cue of cueNames) {
       if (clips.has(cue)) continue;
-      const recording = fetch(`/assets/${cue}.mp3`).then((response) => {
-        if (!response.ok) throw new Error("Audio is unavailable");
+      const recording = fetchResponse(`/assets/${cue}.mp3`, {
+        signal: AbortSignal.timeout(5000),
+      }).then(async response => {
+        if (!response.ok) {
+          await discardBody(response);
+          throw new Error("Audio is unavailable");
+        }
         return response.arrayBuffer();
       });
       clips.set(cue, { recording });

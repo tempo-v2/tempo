@@ -96,6 +96,9 @@ fn transfer_is_atomic_addressed_replayable_and_respects_disclosure() -> Result<(
             }],
         })
     };
+    let interrupted = preview(&mut db, preview_at(0, None)?, &|| true).unwrap_err();
+    assert!(interrupted.is::<crate::optional_read::Unavailable>());
+    let preview = |db: &mut Connection, input| super::preview(db, input, &|| false);
     let expected = preview(&mut db, preview_at(0, Some("a2a3"))?)?;
     assert_eq!(expected["notes"][0]["note"]["text"], "Newer text");
     assert_eq!(expected["notes"][0]["revision"], 2);

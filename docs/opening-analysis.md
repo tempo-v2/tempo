@@ -251,6 +251,13 @@ Masters. A player can choose and confirm any legal reply directly at any depth.
 
 Openings Browse, saved-line replay, game replay and the opening editor use the same board timeline and sources. The user can step through a published route, try moves in memory and return to the original route. Only the owning editor can stage or save a reply. Study supplies the authorized published card address and handles return after a save. Analysis receives an authorized route and never supplies a Study move, assessment or Queue input.
 
+Games keeps analysis of a suggested alternative with its report. That
+workspace cannot transfer its hypothetical moves into an ordinary Library
+draft. Recorded replay still supports repertoire authoring. Current ordinary
+game drafts explicitly carry a null analysisRef. Older game drafts without
+this declaration use the same conservative disclosure check as older
+unaddressed Browser drafts. Retain the original Save request during checks.
+
 Tempo UI owns board shortcuts. Left and Right seek one ply in the active
 viewer's disclosed timeline. Shift with either arrow seeks its beginning or
 end. Home and End do the same with board or move-control focus. F flips the
@@ -324,6 +331,19 @@ threat search.
 
 ## Position evidence and comparison
 
+Visible saved editors and Similar positions share a disclosure check.
+A Study change or hidden tab retires displayed saved moves, nested lines
+and comparison variations. While visible, recheck the dataset and disclosure
+basis five seconds after each check. A changed basis requires fresh addressed
+reads. Retain unsaved drafts behind their original identity and restore only
+authorized content. Do not replay an edit, save or engine comparison.
+Stop observation after the last consumer leaves.
+
+Similar moves and the original reply share one slot claimed before JSON
+extraction, a 2 KiB request limit and a 2 MiB response limit. The deadline
+covers receipt through encoding. Cancellation retains the physical slot
+until the reader finishes.
+
 The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. All five sources start enabled for each visible analysis operation. Source controls apply to that operation. Browse restores the route, cursor, repertoire and orientation independently of the source controls. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.
 
 Opening comparison begins with the current repertoire. The comparison selector pages same-color repertoires using the current dataset. The explicit nearby request reads only one selected repertoire's published position snapshot. It uses the existing two-million-step SQL limit, 250 ms deadline, zero admission wait, one physical reader and 16,384-reply cap. It returns up to ten distinct positions ranked by the existing distance threshold and resolves only those positions and the current reply to published card versions. The lookup and its published reply addresses share one read transaction. An alternate repertoire uses a separate addressed lookup for the original published reply. Empty results and unavailable evidence leave the draft available.
@@ -340,7 +360,10 @@ read snapshot before reading Catalog data. The saved replacement list discloses
 the route through each permitted alternate only.
 An engine comparison rechecks the profile, variant basis and addressed
 positions before returning notation or evaluation under one operation
-deadline. Fresh saves recheck the prepared protected-position addresses in
+deadline. Include every pre-move position in both engine lines. An overlap
+with blind Study withholds the comparison. A peer change or hide retires
+the preview, comparison and pending removal confirmation. Revalidate
+visible saved replacements and reports without rerunning Stockfish. Fresh saves recheck the prepared protected-position addresses in
 the short writer transaction. An exact accepted or discarded command
 recovers its receipt before this recheck. Removing an override first
 authorizes its saved lead-in and the affected continuation prefixes. The
@@ -397,6 +420,18 @@ and the existing cursor. Hiding the document or receiving a withheld page clears
 the affected replay and editing witnesses. A Branch Here draft resumes when
 its saved prefix is confirmed again. Exact save journals remain available for
 receipt recovery.
+
+Analysis of a saved line carries the original dataset, repertoire, side,
+line ID, revision and authorized page address into the Library draft. An
+addressed edit instead preserves its card, version and returned line identity.
+This includes imported variations and comparison edits. Edit from issued
+Study analysis retains the issued address as well. Conceal the tape, name
+and controls until every source authorizes the original version. A changed
+cursor basis cannot certify a later page. Check on restore, peer invalidation
+and return, with five-second visible disclosure checks for missed hints.
+Changing the draft or its destination cannot replace its authority.
+A pending Save is still retryable. A new board draft entered independently
+needs no saved-line check.
 
 Foreground Save preparation records the submitted route's legal position
 identities, including lead-in moves. The writer resolves an accepted exact

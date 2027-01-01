@@ -1,7 +1,8 @@
+import { usePreparation } from "./preparation.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AnalysisBoard } from "./board.jsx";
-import { api, readView, visibleRead } from "./api.js";
+import { readWorkspaceView, readView, visibleRead, visibleOpeningReport } from "./api.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -55,9 +56,10 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
     };
   }, []);
 
-  useEffect(() => visibleRead(async signal => {
+  useEffect(() => visibleOpeningReport(async signal => {
     try {
-      const reply = await readView(patternQuery(scope, days, provider, { pattern: row.id, offset }), signal);
+      const reply = await readWorkspaceView(patternQuery(scope, days, provider, { pattern: row.id, offset }), signal,
+        { key: "openings/patterns/examples" });
       if (signal.aborted) return;
       if (reply.dataset !== scope.dataset) {
         onDatasetChanged(scope.dataset);
@@ -68,9 +70,12 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
     } catch (failure) {
       if (signal.aborted) return;
       if (failure.code === "stale_dataset") onDatasetChanged(scope.dataset);
-      else setError(failure.message);
+      else {
+        setView(null);
+        setError(failure.message);
+      }
     }
-  }, undefined, { refreshOnReturn: true }), [scope, days, provider, row.id, offset, retry, onDatasetChanged]);
+  }, 2500, () => setView(null)).stop, [scope, days, provider, row.id, offset, retry, onDatasetChanged]);
 
   async function draft(example) {
     if (document.hidden) return;
@@ -136,8 +141,8 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
         </div> },
       }} />}
     <div className="controls">
-      {offset > 0 && <button onClick={() => setOffset(offset - pageSize)}>Previous examples</button>}
-      {view?.more && <button onClick={() => setOffset(offset + pageSize)}>More examples</button>}
+      {offset > 0 && <button onClick={() => { setView(null); setOffset(offset - pageSize); }}>Previous examples</button>}
+      {view?.more && <button onClick={() => { setView(null); setOffset(offset + pageSize); }}>More examples</button>}
     </div>
   </div>;
 }
@@ -151,10 +156,9 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
   const [busy, setBusy] = useState(true);
 
   useEffect(() => {
-    let requestedBasis;
-    return visibleRead(async signal => {
+    return visibleOpeningReport(async signal => {
       try {
-        const reply = await readView(patternQuery(scope, days, provider, { offset }), signal);
+        const reply = await readWorkspaceView(patternQuery(scope, days, provider, { offset }), signal, { key: path });
         if (signal.aborted) return;
         if (reply.dataset !== scope.dataset) {
           onDatasetChanged(scope.dataset);
@@ -163,30 +167,39 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
         setView(reply);
         setError("");
         setBusy(false);
-        const sources = [reply.games, reply.study];
-        if (requestedBasis !== reply.basis || sources.some(source => source.state === "preparing")) {
-          await api(path, scope, AbortSignal.any([signal, AbortSignal.timeout(1000)]));
-          requestedBasis = reply.basis;
-        }
       } catch (failure) {
         if (signal.aborted) return;
         if (failure.code === "stale_dataset") onDatasetChanged(scope.dataset);
         else {
+          setView(null);
           setError(failure.message);
           setBusy(false);
         }
       }
-    }, 2500);
+    }, 2500, () => setView(null)).stop;
   }, [scope, days, provider, offset, retry, onDatasetChanged]);
+
+  const preparation = usePreparation(path, scope, 1000);
+  function prepare() {
+    setError("");
+    void preparation.offer(scope, failure => {
+      if (failure.code === "stale_dataset") onDatasetChanged(scope.dataset);
+      else {
+        if (failure.code === "opening_answer_withheld") setView(null);
+        setError(failure.message);
+      }
+    });
+  }
 
   return <>
     <ul className="pattern-source-status" aria-label="Evidence evaluated">
       <SourceStatus name="Games" status={view?.games} noun="games" />
       <SourceStatus name="Study" status={view?.study} noun="graded plays" />
     </ul>
-    {!error && [view?.games, view?.study].some(source => source?.state === "unavailable") &&
-      <button onClick={() => setRetry(n => n + 1)}>Retry preparation</button>}
-    {error && <p role="alert">{error} <button onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
+    <button className="prepare-patterns" disabled={preparation.busy} onClick={prepare}>
+      {preparation.busy ? "Requesting preparation…" : "Prepare patterns"}
+    </button>
+    {error && <p role="alert">{error} <button onClick={() => setRetry(n => n + 1)}>Retry read</button></p>}
     {view && [view.games, view.study].some(source => source.state === "preparing") &&
       <p role="status">Results appear here as each source finishes.</p>}
     {view?.rows.length === 0 && view.games.state === "ready" && view.study.state === "ready" &&
@@ -207,8 +220,8 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
       renderRowDetail={row => expanded === row.id ? <Examples key={row.id + view.basis}
         {...{ row, scope, days, provider, book, onReplay, onDraft, onDatasetChanged }} /> : null} />}
     <div className="controls">
-      {offset > 0 && <button disabled={busy} onClick={() => { setBusy(true); setExpanded(null); setOffset(offset - pageSize); }}>Previous patterns</button>}
-      {view?.more && <button disabled={busy} onClick={() => { setBusy(true); setExpanded(null); setOffset(offset + pageSize); }}>More patterns</button>}
+      {offset > 0 && <button disabled={busy} onClick={() => { setBusy(true); setExpanded(null); setView(null); setOffset(offset - pageSize); }}>Previous patterns</button>}
+      {view?.more && <button disabled={busy} onClick={() => { setBusy(true); setExpanded(null); setView(null); setOffset(offset + pageSize); }}>More patterns</button>}
     </div>
   </>;
 }

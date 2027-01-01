@@ -8,7 +8,7 @@ use crate::{
     study, study_store, tactic_correction, tactic_lesson,
 };
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -42,19 +42,18 @@ struct View {
     lesson: tactic_lesson::Lesson,
 }
 
-fn capture(db: &mut Connection, kind: Kind, id: i64, address: &Address) -> Result<Option<Miss>> {
-    let tx = db.transaction()?;
-    study::check_dataset(Some(&address.dataset), &db::dataset(&tx)?)?;
+fn capture(tx: &Transaction<'_>, kind: Kind, id: i64, address: &Address) -> Result<Option<Miss>> {
+    study::check_dataset(Some(&address.dataset), &db::dataset(tx)?)?;
     let ply = address.miss_ply;
     match kind {
         Kind::StudyAnswer => {
-            if ply != 0 || full_line_store::for_review(&tx, id)?.is_some() {
+            if ply != 0 || full_line_store::for_review(tx, id)?.is_some() {
                 return Ok(None);
             }
-            let Some((answer, attempted)) = study_store::disclosed_answer_miss(&tx, id)? else {
+            let Some((answer, attempted)) = study_store::disclosed_answer_miss(tx, id)? else {
                 return Ok(None);
             };
-            let Some(route) = tactic_correction::original(&tx, "answer", id)? else {
+            let Some(route) = tactic_correction::original(tx, "answer", id)? else {
                 return Ok(None);
             };
             if route.moves != [answer] {
@@ -68,18 +67,18 @@ fn capture(db: &mut Connection, kind: Kind, id: i64, address: &Address) -> Resul
             } else {
                 Surface::Tactics
             };
-            let Some(action) = full_line_store::disclosed_play_miss(&tx, id, ply, surface)? else {
+            let Some(action) = full_line_store::disclosed_play_miss(tx, id, ply, surface)? else {
                 return Ok(None);
             };
             if matches!(kind, Kind::StudyPlay) {
-                let Some(attempt) = full_line_store::review_for_play(&tx, id)? else {
+                let Some(attempt) = full_line_store::review_for_play(tx, id)? else {
                     return Ok(None);
                 };
-                if study_store::state(&tx)? != Some(attempt) {
+                if study_store::state(tx)? != Some(attempt) {
                     return Ok(None);
                 }
             }
-            let Some(route) = tactic_correction::original(&tx, "puzzle", id)? else {
+            let Some(route) = tactic_correction::original(tx, "puzzle", id)? else {
                 return Ok(None);
             };
             Ok(Some(Miss {
@@ -109,16 +108,25 @@ impl Read {
             reader.deadline(),
             optional_read::VM_BUDGET,
             move |db, _| {
-                let miss = capture(db, kind, activity, &address).map_err(|e| {
+                let tx = db.transaction().map_err(|_| Unavailable)?;
+                let miss = capture(&tx, kind, activity, &address).map_err(|e| {
                     if e.is::<study::Conflict>() {
                         e
                     } else {
                         Unavailable.into()
                     }
                 })?;
-                Ok((address, miss))
+                // Unlike the active Study correction, a retained Practice
+                // decision may overlap a subsequent blind Study exercise.
+                let withheld = if matches!(kind, Kind::TacticsPlay) && miss.is_some() {
+                    crate::study_disclosure::withheld_opening_positions(&tx)
+                        .map_err(|_| Unavailable)?
+                } else {
+                    Vec::new()
+                };
+                Ok((address, miss, withheld))
             },
-            move |(address, miss), deadline, cancelled| {
+            move |(address, miss, withheld), deadline, cancelled| {
                 let limit = ProofBudget::new(deadline, &cancelled);
                 let evidence = match miss {
                     Some(input) => {
@@ -127,6 +135,14 @@ impl Read {
                     }
                     None => None,
                 };
+                if let Some(facts) = &evidence {
+                    ensure!(
+                        !facts
+                            .shows_move_from(&withheld, &limit)
+                            .map_err(|_| Unavailable)?,
+                        crate::study_disclosure::OpeningAnswerWithheld
+                    );
+                }
                 let view = evidence.map(|facts| View {
                     version: 1,
                     dataset: address.dataset,

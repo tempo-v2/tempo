@@ -259,7 +259,7 @@ fn bury_pgn_capture(recapture_on_expiry: bool) -> Result<()> {
     let accepted = key.apply_with(&mut db, &prepared, |tx, card| {
         queue_store::prepend_capture(tx, card, yesterday)
     })?;
-    let card = accepted["id"].as_str().unwrap();
+    let card = accepted.id.as_str();
     prepare(&mut db, yesterday).context("prepare capture day")?;
     let attempt = next(&mut db, yesterday).context("issue priority Capture")?.unwrap();
     let issued = current(&db, None, yesterday)?.unwrap();
@@ -289,7 +289,7 @@ fn bury_pgn_capture(recapture_on_expiry: bool) -> Result<()> {
         let saved = key.apply_with(&mut db, &prepared, |tx, card| {
             queue_store::prepend_capture(tx, card, release)
         })?;
-        assert_eq!(saved["id"], card);
+        assert_eq!(saved.id, card);
     }
     crate::daily_store::release_tactic_holds(&mut db, &daily_store::day_at(today)?)?;
     prepare(&mut db, today).context("prepare after hold expiry")?;
@@ -350,7 +350,7 @@ fn pgn_capture_promotes_an_ungraded_backlog_reservation() -> Result<()> {
     let saved = key.apply_with(&mut db, &prepared, |tx, card| {
         queue_store::prepend_capture(tx, card, now)
     })?;
-    assert_eq!(saved["id"], card);
+    assert_eq!(saved.id, card);
     prepare(&mut db, now)?;
     let issued = next(&mut db, now)?.unwrap();
     assert_ne!(issued.attempt, active.attempt);

@@ -8,6 +8,12 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
+// A transport which acknowledges cancellation frees the retry slot.
+// The uncooperative transport has its own repeated-poll regression below.
+function settleOnAbort(signal) {
+  return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+}
+
 function deferred() {
   let resolve;
   const response = new Promise(done => { resolve = done; });
@@ -1055,7 +1061,7 @@ test("failed Priority list refreshes allow one addressed recheck to reach its de
     list: fixture => reportReads++ === 0 ? Response.json(fixture) : new Response(null, { status: 500 }),
     inspect: (_index, signal) => {
       checks.push(signal);
-      if (checks.length > 1) return new Promise(() => {});
+      if (checks.length > 1) return settleOnAbort(signal);
     },
   });
   assert.ok(screen.button(/^e4 c5$/));
@@ -1154,7 +1160,8 @@ test("a recovered ranked disclosure basis revokes a board with an addressed retr
     },
     inspect: (_index, signal) => {
       probes.push(signal);
-      if (probes.length > 1) return recheck.response;
+      if (probes.length === 2) return settleOnAbort(signal);
+      if (probes.length > 2) return recheck.response;
     },
   });
   await screen.click(/^e4 c5$/);
@@ -1301,7 +1308,10 @@ for (const fromBrowse of [true, false]) {
     assert.equal(reports, beforeOutside, "Outside must not read Priority");
     outside = false;
     await screen.click(/^Back to priority gaps$/);
-    await screen.until(() => admissions.length > 0, "forecast admission on return to Priority gaps");
+    await screen.until(() => reports > beforeOutside, "read on return to Priority gaps");
+    assert.deepEqual(admissions, [], "navigation may not start preparation");
+    await screen.click(/^Refresh priorities$/);
+    await screen.until(() => admissions.length > 0, "explicit forecast admission");
     assert.deepEqual(admissions, [{ dataset: "profile" }]);
   });
 }
@@ -1937,7 +1947,7 @@ test("priority confirmation reports conflicting learner branches even when there
   assert.equal(saves, 0);
 });
 
-test("a changed archive basis requests one background refresh per input version", async t => {
+test("Priority polling and visibility cannot request preparation after an input change or refresh", async t => {
   let revision = 1;
   let reads = 0;
   const refreshes = [];
@@ -1952,13 +1962,19 @@ test("a changed archive basis requests one background refresh per input version"
     },
   });
   assert.deepEqual(refreshes, []);
-  revision++;
-  await screen.until(() => refreshes.length === 1, "refresh after import");
-  const prior = reads;
-  await screen.until(() => reads > prior, "same input version");
-  revision++;
-  await screen.until(() => refreshes.length === 2, "refresh after second import");
-  assert.deepEqual(refreshes, [{ dataset: "profile" }, { dataset: "profile" }]);
+  for (const manual of [false, true]) {
+    if (manual) {
+      await screen.click(/^Refresh priorities$/);
+      await screen.until(() => refreshes.length === 1, "explicit refresh");
+    }
+    const prior = reads;
+    revision++;
+    await screen.until(() => reads > prior, "stale priority order");
+    await screen.visibility(true);
+    await screen.visibility(false);
+    await screen.until(() => reads > prior + 1, "read on return");
+    assert.deepEqual(refreshes, manual ? [{ dataset: "profile" }] : []);
+  }
 });
 
 test("Priority saves advance through the prepared order while refresh is held and preserve the next draft when it publishes", async t => {
@@ -2127,6 +2143,7 @@ for (const mode of ["priority", "scan"]) for (const withheld of [false, true]) t
   await screen.click(/^Edit reply with draft branches$/);
   await screen.click(/^Add imported branches to repertoire$/);
   assert.deepEqual(handoffs, [{ fen, moves: ["e2e4", "e7e5", "g1f3", "d7d6"], variations: [["e2e4", "e7e5", "g1f3", "b8c6"]],
+    savedRef: { kind: "edit", dataset: line.dataset, ...target, id: line.id, revision: line.revision },
     start_at: 2, dataset: "profile", color: "white", destination: { id: comparison.id, color: "white", example_line: line.name } }]);
 
   const editorLink = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn a'), "addressed editor Lichess link");
@@ -2301,4 +2318,35 @@ test("coverage defaults survive a late refresh failure after a shortcut save on 
   assert.match(screen.document.body.textContent, /Default for 1.e4 c5/);
   assert.equal(screen.document.querySelector(".priority-gap-destination select").value, "b");
   assert.equal(reads, 2);
+});
+test("a held Priority gap delivery survives repeated failed polls without duplicate physical reads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = ms => act(async () => { t.mock.timers.tick(ms); });
+  const held = deferred();
+  let lists = 0;
+  const signals = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => lists++ === 0 ? Response.json(fixture) : new Response(null, { status: 500 }),
+    inspect: (_index, signal) => {
+      signals.push(signal);
+      if (signals.length > 1) return held.response;
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await advance(110);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/)?.disabled, false);
+  await advance(1690);
+  for (let i = 0; i < 4; i++) {
+    await advance(1000);
+    await advance(300);
+    await advance(500);
+  }
+  assert.ok(lists >= 4);
+  assert.equal(signals[1].reason.name, "TimeoutError");
+  assert.equal(signals.length, 2, "an expired UI deadline cannot free a physical request");
+  assert.ok(!screen.button(/^Confirm Nf3 and next$/));
+  await act(async () => held.resolve({ status: "withheld" }));
+  await advance(1800);
+  assert.ok(signals.length > 2, "the next poll can deliver after physical settlement");
 });

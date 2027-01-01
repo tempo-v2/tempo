@@ -109,15 +109,25 @@ pub fn retain_legacy_answer(
     Ok(())
 }
 
-pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Option<CorrectionView>> {
-    let saved = tx.query_row("SELECT played,reply FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3",
-        (kind,input.activity,input.step), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-    saved
-        .map(|(played, reply)| {
-            ensure!(played == input.played, Conflict::Submission);
-            Ok(serde_json::from_str(&reply)?)
-        })
-        .transpose()
+pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<bool> {
+    let saved: Option<String> = tx.query_row(
+        "SELECT played FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3",
+        (kind, input.activity, input.step), |r| r.get(0),
+    ).optional()?;
+    if let Some(played) = saved {
+        ensure!(played == input.played, Conflict::Submission);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn retained(db: &Connection, kind: &str, activity: i64, step: usize) -> Result<CorrectionView> {
+    let reply: String = db.query_row(
+        "SELECT reply FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3
+         AND length(CAST(reply AS BLOB))<=2097152",
+        (kind, activity, step), |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&reply)?)
 }
 
 pub fn advance(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<CorrectionView> {
@@ -189,7 +199,8 @@ mod tests {
             tx.commit()?;
             let changes = db.total_changes();
             let tx = db.transaction()?;
-            let replayed = replay(&tx, "puzzle", &input)?.unwrap();
+            assert!(replay(&tx, "puzzle", &input)?);
+            let replayed = retained(&tx, "puzzle", input.activity, input.step)?;
             assert_eq!(
                 serde_json::to_value(reply)?,
                 serde_json::to_value(replayed)?

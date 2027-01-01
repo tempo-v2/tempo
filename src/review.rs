@@ -27,10 +27,27 @@ fn completed_card(db: &Connection, card: &str) -> Result<()> {
     Ok(())
 }
 
+/// Authentication ends on the writer. Only the addressed reader may
+/// reconstruct an authenticated historical result.
+pub(crate) enum Acceptance<T, R = ()> {
+    Fresh(T),
+    Replay(R),
+}
+
+#[cfg(test)]
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
+    match accept_answer(db, input)? {
+        Acceptance::Fresh(view) => Ok(view),
+        Acceptance::Replay(receipt) => study_store::retained_answer(db, receipt),
+    }
+}
+
+pub(crate) fn accept_answer(
+    db: &mut Connection, input: AnswerIntentV1,
+) -> Result<Acceptance<AcceptedView, crate::study::AnswerReplay>> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let issued = match study_store::begin_answer(&tx, &input)? {
-        AnswerState::Replayed(view) => return Ok(view),
+        AnswerState::Replayed(receipt) => return Ok(Acceptance::Replay(receipt)),
         AnswerState::Pending(issued) => issued,
     };
     let rating = if chess::answer_matches(&issued.answers, issued.action.played()) {
@@ -51,21 +68,32 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
     completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
-    Ok(accepted)
+    Ok(Acceptance::Fresh(accepted))
+}
+
+#[cfg(test)]
+pub(crate) fn correct_tactic(
+    db: &mut Connection, input: crate::tactic_correction::Command, kind: &str, study: bool,
+) -> Result<crate::study::CorrectionView> {
+    let (activity, step) = (input.activity, input.step);
+    match accept_correction(db, input, kind, study)? {
+        Acceptance::Fresh(view) => Ok(view),
+        Acceptance::Replay(()) => crate::tactic_correction::retained(db, kind, activity, step),
+    }
 }
 
 /// Route the addressed ungraded command through Study's active identity or the
 /// full-line play's surface. The correction store receives only that address.
-pub(crate) fn correct_tactic(
+pub(crate) fn accept_correction(
     db: &mut Connection, input: crate::tactic_correction::Command, kind: &str, study: bool,
-) -> Result<crate::study::CorrectionView> {
+) -> Result<Acceptance<crate::study::CorrectionView>> {
     let tx = db.transaction_with_behavior(Immediate)?;
     crate::study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
     if kind == "puzzle" {
         full_line_store::check_surface(&tx, input.activity,
             if study { full_line::Surface::Study } else { full_line::Surface::Tactics })?;
     }
-    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? { return Ok(reply); }
+    if crate::tactic_correction::replay(&tx, kind, &input)? { return Ok(Acceptance::Replay(())); }
     if study {
         let attempt = if kind == "answer" { input.activity }
             else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
@@ -73,7 +101,7 @@ pub(crate) fn correct_tactic(
     }
     let reply = crate::tactic_correction::advance(&tx, kind, &input)?;
     tx.commit()?;
-    Ok(reply)
+    Ok(Acceptance::Fresh(reply))
 }
 
 #[cfg(test)]
@@ -98,6 +126,7 @@ pub enum FullLineSurface {
     },
 }
 
+#[cfg(test)]
 pub fn move_full_line(
     db: &mut Connection,
     input: full_line::Move,
@@ -106,12 +135,23 @@ pub fn move_full_line(
     move_full_line_at(db, input, surface, Utc::now().timestamp())
 }
 
+#[cfg(test)]
 pub(crate) fn move_full_line_at(
     db: &mut Connection,
     input: full_line::Move,
     surface: FullLineSurface,
     now: i64,
 ) -> Result<full_line::MoveReply> {
+    let (play, step) = (input.play, input.step);
+    match accept_move(db, input, surface, now)? {
+        Acceptance::Fresh(view) => Ok(view),
+        Acceptance::Replay(()) => full_line_store::retained_move(db, play, step),
+    }
+}
+
+pub(crate) fn accept_move(
+    db: &mut Connection, input: full_line::Move, surface: FullLineSurface, now: i64,
+) -> Result<Acceptance<full_line::MoveReply>> {
     let tx = db.transaction_with_behavior(Immediate)?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
     full_line_store::check_surface(
@@ -127,8 +167,8 @@ pub(crate) fn move_full_line_at(
         .clone()
         .map_or(AnswerAction::Reveal, AnswerAction::Play);
     let encoded = serde_json::to_string(&action)?;
-    if let Some(reply) = full_line_store::replay_move(&tx, input.play, input.step, &encoded)? {
-        return Ok(reply);
+    if full_line_store::replay_move(&tx, input.play, input.step, &encoded)? {
+        return Ok(Acceptance::Replay(()));
     }
 
     let issued = full_line_store::load(&tx, input.play)?;
@@ -199,7 +239,7 @@ pub(crate) fn move_full_line_at(
     };
     let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
-    Ok(full_line::MoveReply { view, before_fen })
+    Ok(Acceptance::Fresh(full_line::MoveReply { view, before_fen }))
 }
 
 fn settle_practice_miss(
@@ -419,6 +459,7 @@ fn opening_assessment(
     Ok(repeat)
 }
 
+#[cfg(test)]
 pub fn opening_command(
     db: &mut Connection,
     input: opening_line::Command,
@@ -426,19 +467,38 @@ pub fn opening_command(
     opening_command_at(db, input, Utc::now().timestamp())
 }
 
+#[cfg(test)]
 pub fn opening_command_at(
     db: &mut Connection,
     input: opening_line::Command,
     now: i64,
 ) -> Result<serde_json::Value> {
+    match accept_opening(db, input, now)? {
+        OpeningAcceptance::Fresh(reply) => Ok(reply),
+        OpeningAcceptance::Replay(command) => opening_line::retained_reply(db, &command),
+    }
+}
+
+pub(crate) enum OpeningAcceptance {
+    Fresh(serde_json::Value),
+    Replay(opening_line::Command),
+}
+
+/// The writer authenticates the immutable command before the delivery layer
+/// can ask for an optional historical board.
+pub(crate) fn accept_opening(
+    db: &mut Connection,
+    input: opening_line::Command,
+    now: i64,
+) -> Result<OpeningAcceptance> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
         Some(queue_store::advance_opening_pass(&tx, &card, now)?)
     } else {
         None
     };
-    let reply = match opening_line::apply(&tx, input, now, next_work)? {
-        opening_line::Transition::Replay(reply) => reply,
+    let acceptance = match opening_line::apply(&tx, input, now, next_work)? {
+        opening_line::Transition::Replay(command) => OpeningAcceptance::Replay(command),
         opening_line::Transition::Pending(pending) => {
             let repeat = pending
                 .assessment
@@ -449,11 +509,11 @@ pub fn opening_command_at(
             if let Some((work, completed)) = applied.finished {
                 queue_store::finish(&tx, work, completed, now)?;
             }
-            applied.reply
+            OpeningAcceptance::Fresh(applied.reply)
         }
     };
     tx.commit()?;
-    Ok(reply)
+    Ok(acceptance)
 }
 
 pub(crate) fn contrast_command(

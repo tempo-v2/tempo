@@ -2,10 +2,17 @@
 //! protected positions and publication lookup on the same read snapshot.
 use crate::{db, opening_reply_job, optional_read};
 use anyhow::Result;
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::path::PathBuf;
+
+pub(crate) use crate::study_disclosure::withheld_opening_positions as spar_protected_positions;
+
+pub(crate) fn authorize_spar_report(
+    db: &rusqlite::Connection,
+    positions: &[String],
+) -> Result<()> {
+    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    crate::study_disclosure::check_opening_positions(positions, &withheld)
+}
 
 pub(crate) fn authorize_spar_prefix(
     db: &rusqlite::Connection,
@@ -47,12 +54,11 @@ pub(crate) async fn removal(
 
 pub(crate) async fn replacement(
     database: PathBuf,
+    admission: optional_read::Admission,
     input: crate::opening_reply_edit::ReplaceReply,
 ) -> Result<Vec<u8>> {
-    optional_read::project_before(
-        optional_read::Reader::OpeningRemovalPreview,
+    admission.project(
         database,
-        Instant::now() + Duration::from_secs(2),
         8_000_000,
         move |db, stopped| {
             crate::study_card_actions::preview_opening_replacement(db, input, stopped)
@@ -158,19 +164,24 @@ pub(crate) async fn game_review(
     optional_read::read_until(
         optional_read::Reader::GameOpeningReview,
         database,
-        move |db, stopped| crate::game_opening_review::read(db, pair, query, stopped),
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            crate::game_opening_review::read(&tx, &withheld, pair, query, stopped)
+        },
     )
     .await
 }
 
 pub(crate) async fn similar(
     database: PathBuf,
+    admission: optional_read::Admission,
     request: crate::repertoire_similarity::BrowseRequest,
 ) -> Result<Vec<u8>> {
     use crate::repertoire_similarity::{BrowseReply, BrowseStatus};
-    optional_read::read_until(
-        optional_read::Reader::RepertoireSimilarity,
+    admission.project(
         database,
+        optional_read::VM_BUDGET,
         move |db, stopped| {
             let tx = db.transaction()?;
             if !request.matches_dataset(&tx)? {
@@ -181,18 +192,20 @@ pub(crate) async fn similar(
             let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             request.read(&tx, &withheld, stopped)
         },
+        optional_read::encode,
     )
     .await
 }
 
 pub(crate) async fn position_reply(
     database: PathBuf,
+    admission: optional_read::Admission,
     request: crate::repertoire_similarity::PositionReplyRequest,
 ) -> Result<Vec<u8>> {
     use crate::repertoire_similarity::PositionReply;
-    optional_read::read_until(
-        optional_read::Reader::RepertoireSimilarity,
+    admission.project(
         database,
+        optional_read::VM_BUDGET,
         move |db, _| {
             let tx = db.transaction()?;
             if db::dataset(&tx)? != request.dataset {
@@ -201,6 +214,7 @@ pub(crate) async fn position_reply(
             let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             request.read(&tx, &withheld)
         },
+        optional_read::encode,
     )
     .await
 }
@@ -210,20 +224,19 @@ impl Patterns {
     pub(crate) fn new(database: PathBuf) -> Self {
         Self(database)
     }
-    pub(crate) async fn verify(&self, scope: crate::opening_patterns::Scope) -> Result<()> {
-        optional_read::read(
-            optional_read::Reader::OpeningPatterns,
-            self.0.clone(),
-            move |db| scope.verify_admission(db),
-        )
-        .await?;
-        Ok(())
+    pub(crate) async fn verify(&self, admission: optional_read::Admission, scope: crate::opening_patterns::Scope) -> Result<()> {
+        admission.project(self.0.clone(), optional_read::VM_BUDGET,
+            move |db, _| scope.verify_admission(db), |_, _, _| Ok(())).await
     }
     pub(crate) async fn read(&self, query: crate::opening_patterns::Query) -> Result<Vec<u8>> {
         optional_read::read(
             optional_read::Reader::OpeningPatterns,
             self.0.clone(),
-            move |db| crate::opening_patterns::read(db, query),
+            move |db| {
+                let tx = db.transaction()?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                crate::opening_patterns::read(&tx, &withheld, query)
+            },
         )
         .await
     }

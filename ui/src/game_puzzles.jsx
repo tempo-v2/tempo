@@ -1,8 +1,8 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { commandAttempt, readViewWithRetry, reservedCommand, visibleRead } from "./api.js";
+import { readPracticePlay, usePracticeVisibility, useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 import { TacticalTrends } from "./tactical_trends.jsx";
 
@@ -46,6 +46,23 @@ function admitStartDelivery(kind, intent) {
 function finishStartDelivery(kind, intent, departedFailure) {
   activeStarts.delete(startKey(intent));
   publishStartDelivery(kind, -1, departedFailure);
+}
+
+// Move recovery follows the submitted decision, independent of the
+// collection Start slots. A returning board can join its own delivery.
+const moveDeliveries = new Map();
+function deliverMove(lane, command) {
+  const { dataset, play, step, played } = command.intent;
+  const key = JSON.stringify([dataset, play, step, played]);
+  for (const pending of moveDeliveries.values()) {
+    if (pending.key === key) return pending.result;
+  }
+  if (moveDeliveries.has(lane)) throw new Error("Another move is still being confirmed. Retry.");
+  const reservation = reservedCommand();
+  const result = deliverPuzzleCommand(scope, command, undefined, undefined, reservation.send)
+    .finally(() => reservation.release(() => moveDeliveries.delete(lane)));
+  moveDeliveries.set(lane, { key, result });
+  return result;
 }
 
 const pieces = {
@@ -327,6 +344,7 @@ function themeOf(entry) {
 }
 
 function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt, onJumpSettled, focus }) {
+  usePracticeVisibility();
   const [theme, setTheme] = useState("");
   const [piece, setPiece] = useState("");
   const [from, setFrom] = useState("");
@@ -349,6 +367,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const foregroundRequest = useRef(null);
   const hasSelection = useRef(false);
   const mounted = useRef(false);
+  const refreshPlay = useRef(null);
   const [moveRecovery, setMoveRecovery] = useState(0);
   const [moveIssue, setMoveIssue] = useState(null);
   const moveCursor = useRef(null);
@@ -373,7 +392,14 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; selection.current++; };
+    const hide = () => { if (document.hidden) refreshPlay.current?.abort(); };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      mounted.current = false;
+      selection.current++;
+      refreshPlay.current?.abort();
+      document.removeEventListener("visibilitychange", hide);
+    };
   }, []);
 
   function retrySavedStarts() {
@@ -427,8 +453,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function remember(view, entry) {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
-    setPlay({ view, entry });
+    const saved = { play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) };
+    try { sessionStorage.setItem(storageKey, JSON.stringify(saved)); } catch { /* Retain the address in this mount. */ }
+    if (view.acceptedRequest) {
+      setPlay(null);
+      setRestoreRetry({ saved, confirmed: selection.current });
+    } else setPlay({ view, entry });
   }
 
   function leave() {
@@ -469,12 +499,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   async function loadPlay(id, entry, signal, generation = selection.current) {
     const addressed = { dataset, play: id, puzzle: entry.puzzle };
-    const read = async () => decodePuzzle(await readViewWithRetry("tactics/plays/" + id, signal), scope, addressed);
+    const read = async () => decodePuzzle(await readPracticePlay(id, signal), scope, addressed);
     let view = await read();
     const item = await nextPuzzleCommand(scope, undefined, dataset, { play: id });
     signal?.throwIfAborted();
     if (item) {
-      await deliverPuzzleCommand(scope, item.command);
+      await deliverMove("selected", item.command);
       view = await read();
     }
     if (mounted.current && !signal?.aborted && selection.current === generation) {
@@ -502,6 +532,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       (!jump || requested.current === jump);
     setRestoreIssue(null);
     setStartState({ pending: true });
+    const delivery = reservedCommand();
     let failed = false;
     try {
       const saved = await savePuzzleCommand(scope, command);
@@ -510,7 +541,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       if (predecessor) forgetCompleted(predecessor);
       const view = await deliverPuzzleCommand(scope, saved, accepted => {
         if (current()) remember(accepted, saved.entry);
-      });
+      }, undefined, delivery.send);
       if (!current()) return;
       foregroundRequest.current = null;
       if (!view) {
@@ -525,7 +556,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       if (error.code === "stale_dataset") onDatasetChanged();
       else setStartState({ issue: error.message, command, entry });
     } finally {
-      finishStartDelivery("foreground", command.intent, failed && !current());
+      delivery.release(() => finishStartDelivery("foreground", command.intent, failed && !current()));
     }
   }
 
@@ -546,7 +577,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         else if (step.value.kind === "candidate") decision = "deliver";
         else if (step.value.kind === "failure") moveFailure.current ??= step.value.error;
         else if (step.value.kind === "deliver") {
-          try { await deliverPuzzleCommand(scope, step.value.command); decision = true; }
+          try { await deliverMove("recovery", step.value.command); decision = true; }
           catch (error) {
             if (error.code === "stale_dataset") throw error;
             moveFailure.current ??= error;
@@ -597,17 +628,18 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             startRecoveryWaiting.current = true;
             return;
           }
+          const delivery = reservedCommand();
           let failed = false;
           try {
             await deliverPuzzleCommand(scope, step.value.command, accepted => {
               if (!signal.aborted && mounted.current && selection.current === generation &&
                   !requested.current && !hasSelection.current) {
                 restoreCollection(step.value.command.entry);
-                remember(accepted, step.value.command.entry);
                 hasSelection.current = true;
                 selection.current++;
+                remember(accepted, step.value.command.entry);
               }
-            });
+            }, undefined, delivery.send);
             decision = true;
           } catch (error) {
             failed = true;
@@ -615,7 +647,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             startFailure.current ??= error;
             decision = false;
           } finally {
-            finishStartDelivery("recovery", step.value.command.intent, failed && signal.aborted);
+            delivery.release(() => finishStartDelivery("recovery", step.value.command.intent, failed && signal.aborted));
           }
         }
       }
@@ -639,7 +671,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const generation = selection.current;
     let saved;
     try {
-      if (requested.current?.dataset === dataset) return;
+      if (restoreRetry?.confirmed !== undefined) {
+        if (generation !== restoreRetry.confirmed) return;
+      } else if (requested.current?.dataset === dataset) return;
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
@@ -667,7 +701,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     } catch (error) {
       if (signal.aborted || selection.current !== generation) return;
       if (error.code === "stale_dataset") onDatasetChanged();
-      else setRestoreIssue({ message: error.message, saved });
+      else setRestoreIssue({ code: error.code, message: error.message, saved, confirmed: restoreRetry?.confirmed });
     }
   }), [dataset, restoreRetry]);
 
@@ -714,7 +748,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           if (controller.signal.aborted) return;
           if (previous?.correction?.guide || resumingSet) return;
         } catch (error) {
-          if (mounted.current && !controller.signal.aborted) setRestoreIssue({ message: error.message, saved });
+          if (mounted.current && !controller.signal.aborted) setRestoreIssue({ code: error.code, message: error.message, saved });
           return;
         } finally {
           if (jumpRead.current === controller) jumpRead.current = null;
@@ -725,6 +759,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     void openRequested().finally(() => onJumpSettled?.(startAt));
   }, [startAt, dataset, startSlots, deliveries.recovery, restoreRetry]);
 
+  function retryRestore() {
+    if (restoreIssue.confirmed === undefined) openedAddress.current = null;
+    setRestoreIssue(null);
+    setRestoreRetry({ saved: restoreIssue.saved, confirmed: restoreIssue.confirmed });
+  }
+  useWithheldResume(overlayOpen || play ? null : restoreIssue, retryRestore);
   const rows = visible?.page?.rows ?? [];
   const motifs = snapshot?.page?.motifs ?? [];
   const themeOptions = theme && !motifs.includes(theme) ? [...motifs, theme] : motifs;
@@ -760,7 +800,14 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       }
     }
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
-      onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
+      beginDelivery={() => command => deliverMove("selected", command)}
+      onView={next => remember(next, entry)} onRefresh={() => {
+        refreshPlay.current?.abort();
+        const request = new AbortController();
+        refreshPlay.current = request;
+        if (document.hidden) request.abort();
+        return loadPlay(view.play, entry, request.signal);
+      }}
       onSolved={hasNext && !startState && (focusedPlay || !startAt && startSlots < 2) ? advance : undefined}
       onCorrected={focusedPlay && focus.continuous && !startState ? advance : undefined}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
@@ -789,11 +836,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   if (focus) return <>
     {setControls}
     {restoreIssue ? <p role="alert">{restoreIssue.message} <button
-      onClick={() => {
-        openedAddress.current = null;
-        setRestoreIssue(null);
-        setRestoreRetry({});
-      }}>Retry saved play</button></p>
+      onClick={retryRestore}>Retry saved play</button></p>
       : startState?.issue ? <p role="alert">{startState.issue} {startState.command &&
         <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</p>
       : <p role="status">Opening puzzle…</p>}
@@ -846,7 +889,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
     </p>}
     {restoreIssue && <p role="alert">{restoreIssue.message} <button
-      onClick={() => setRestoreRetry({ saved: restoreIssue.saved })}>Retry saved play</button></p>}
+      onClick={retryRestore}>Retry saved play</button></p>}
     {recoveryIssue && <p role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></p>}
     {moveIssue && <p role="alert">{moveIssue} <button onClick={() => {
       moveCursor.current = null;

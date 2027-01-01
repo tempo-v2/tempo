@@ -1,5 +1,6 @@
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
 
@@ -31,7 +32,32 @@ def delivery(payload, kind, next_version=5):
     return {"request_id": payload["request_id"], "delivery": kind, "receipt": receipt}
 
 
+class BackfillTests(unittest.TestCase):
+    def test_hidden_counts_leave_status_unresolved_until_settlement(self):
+        tempo = client.LocalTempo("http://127.0.0.1:9000")
+        args = SimpleNamespace(action="status", after=0)
+        for withheld, expected in [(True, 3), (False, 2)]:
+            page = {"state": "done", "counts_withheld": withheld,
+                    "counts": {"backfill": {} if withheld else {"needs_review": 1}}}
+            with patch.object(tempo, "request", side_effect=[{"dataset": "data"}, page]), \
+                    patch("builtins.print"):
+                self.assertEqual(client.backfill(tempo, args), expected)
+
+
 class JournalTests(unittest.TestCase):
+    def test_known_acceptance_without_details_waits_for_receipt_before_chaining(self):
+        payload = command(1)
+        tempo = client.LocalTempo("http://127.0.0.1:9000")
+        for code in ("opening_answer_withheld", "view_unavailable"):
+            with patch.object(tempo, "request", return_value={
+                "delivery": "replayed", "request_id": payload["request_id"],
+                "dataset": payload["dataset"], "receipt": None, "code": code,
+            }) as post, patch.object(client.time, "sleep"):
+                with self.assertRaisesRegex(client.ClientError, "accepted"):
+                    client.submit(tempo, payload)
+                post.assert_called_once_with(client.MISSES, payload)
+
+
     def test_prepare_keeps_its_dataset_for_archive_reads_and_stops_on_mismatch(self):
         tempo = client.LocalTempo("http://127.0.0.1:9000")
 

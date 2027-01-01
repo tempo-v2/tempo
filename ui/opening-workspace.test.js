@@ -23,6 +23,27 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const saved = [];
   const authoringHandoffs = [];
   const calls = [];
+  let protectedCard = null;
+  let proofUnavailable = false;
+  let heldProof;
+  let poll;
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    const timer = schedule(callback, delay, ...args);
+    if (delay === 5000 && callback.name === "poll") poll = () => { clearTimeout(timer); return callback(); };
+    return timer;
+  });
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const announce = () => act(async () => {
+    for (const channel of [...channels]) channel.onmessage();
+  });
   let withholdPreview = true;
   let holdStockfish = false;
   const heldStockfish = [];
@@ -84,6 +105,10 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       case "/api/study/card-analysis":
         return Response.json({ dataset, boards: [{ ...left,
           editor: { ...current, kind: "opening", editable: true, title: left.name } }] });
+      case "/api/openings/consistency/disclosure":
+        if (heldProof) return heldProof;
+        if (proofUnavailable) return Response.json({}, { status: 503 });
+        return Response.json({ dataset, disclosure_basis: protectedCard ?? "open" });
       case "/api/openings/edit":
         if (input) {
           saved.push(input);
@@ -92,6 +117,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         }
         {
           const card = address.searchParams.get("card");
+          if (card === protectedCard) return Response.json({ code: "card_answer_hidden", error: "Hidden reply" }, { status: 409 });
           const held = heldOpenings.get(card);
           heldOpenings.delete(card);
           return held ?? Response.json(card === current.card ? left : right);
@@ -112,6 +138,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       case "/api/openings/repertoires":
         return Response.json([{ id: book, color: "black", example_line: "Black Italian" }]);
       case "/api/openings/similar-moves":
+        if (protectedCard === similar.card) return Response.json({ status: "withheld" });
         return Response.json({ status: "ranked", moves: [], current, coverage: { first_move: "b4c3" },
           nearby: input.nearby ? [{
             target: similar, first_move: "d7d5", san: "d5", distance: 6,
@@ -119,6 +146,10 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
           }] : undefined });
       case "/api/openings/consistency/compare":
         assert.deepEqual(input, { dataset, targets: [current, similar] });
+        if (input && calls.filter(call => call.path === address.pathname).length === 1) {
+          const saved = { variation: "Private variation" };
+          return Response.json({ status: "compared", boards: [{ saved, alternative: saved }] });
+        }
         return Response.json({ status: "busy" });
       case "/api/analysis/threat":
         return Response.json({ status: "unavailable" });
@@ -159,6 +190,26 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       dataset, repertoire: book, color: "black" };
     const handlers = { sounds: { cancel() {}, play() {} }, onCancel() {},
       onAuthor: route => authoringHandoffs.push(route), analysisDraft: source };
+    await t.test("CardAnalysis coalesces peer hints while an obsolete proof fetch drains", async () => {
+      const proofs = () => calls.filter(call => call.path === "/api/openings/consistency/disclosure").length;
+      await act(async () => root.render(createElement(module.exports.CardAnalysis, {
+        opened: { ref: { dataset, kind: "opening", id: 17, revision: 1 } },
+        sounds: handlers.sounds, close() {},
+      })));
+      assert.equal(proofs(), 1);
+      let finish;
+      heldProof = new Promise(resolve => { finish = resolve; });
+      await announce();
+      assert.equal(proofs(), 2);
+      await announce();
+      const inFlightCount = proofs();
+      heldProof = null;
+      await act(async () => finish(Response.json({ dataset, disclosure_basis: "obsolete" })));
+      assert.equal(inFlightCount, 2);
+      assert.equal(proofs(), 3);
+    });
+    await act(async () => root.render(null));
+    calls.length = 0;
     for (const entry of ["analysis", "analysis then Edit", "ordinary editor"]) {
       await t.test(entry + " preserves comparison editor permissions", async () => {
         let target = { dataset, ...current };
@@ -204,6 +255,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.deepEqual(authoringHandoffs.at(-1), {
       fen: right.route.fen, moves: [...right.route.moves.slice(0, 15), "b4c3"],
       variations: [[...right.route.moves.slice(0, 15), "d7d5"]], start_at: 15, dataset, color: "black",
+      savedRef: { kind: "edit", dataset, ...similar, id: right.id, revision: right.revision },
       destination: { id: book, color: "black", example_line: right.name },
     });
     await act(async () => root.render(null));
@@ -289,6 +341,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await click("Add imported branches to repertoire");
     assert.deepEqual(authoringHandoffs, [{ fen: left.route.fen, moves: [...left.route.moves.slice(0, 15), "d7d5", ...extensionMoves],
       variations: [[...left.route.moves.slice(0, 15), "b4c3"]], start_at: 15, dataset, color: "black",
+      savedRef: { kind: "edit", dataset, ...current, id: left.id, revision: left.revision },
       destination: { id: book, color: "black", example_line: left.name } }]);
     assert.equal(saved.length, 0, "branch handoff is not a Study edit command");
     await click("Discard imported branches and return to line");
@@ -300,6 +353,30 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await click("Use d5 in this edit");
     const originalDraft = document.querySelector("textarea").value;
     assert.match(originalDraft, /O-O d5$/);
+    await t.test("another window can revoke and restore the visible editor without losing the draft", async () => {
+      protectedCard = current.card;
+      await announce();
+      assert.equal(Boolean(document.querySelector("textarea")), false, "the parent saved route must disappear");
+      protectedCard = null;
+      await announce();
+      assert.equal(notation(), originalDraft);
+    });
+    protectedCard = null;
+    await t.test("failed disclosure observations refresh addressed data without restarting Stockfish", async () => {
+      await settle();
+      const count = () => calls.filter(call => call.path.endsWith("/engine-moves")).length;
+      const before = count();
+      const reads = lookups(current.card).length;
+      proofUnavailable = true;
+      for (let index = 0; index < 2; index++) {
+        await act(async () => poll?.());
+        await settle();
+        assert.equal(notation(), originalDraft);
+      }
+      proofUnavailable = false;
+      assert.equal(lookups(current.card).length, reads + 2);
+      assert.equal(count(), before);
+    });
     const initialLookups = lookups(current.card).length;
     const protectedReply = holdOpening(current.card);
     const callsBeforeHide = calls.length;
@@ -308,7 +385,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await setHidden(false);
     assert.equal(document.querySelector("textarea"), null, "wait for a current authorization read");
     assert.equal(lookups(current.card).length, initialLookups + 1);
-    assert.deepEqual(calls.slice(callsBeforeHide).map(call => call.path), ["/api/openings/edit"],
+    assert.deepEqual(calls.slice(callsBeforeHide).map(call => call.path).filter(path => path !== "/api/openings/consistency/disclosure"), ["/api/openings/edit"],
       "no optional sources run before the saved route is authorized");
     assert.deepEqual(lookups(current.card).at(-1), { dataset, ...current });
     await act(async () => protectedReply(Response.json(
@@ -350,6 +427,37 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     ]);
     await click("Check both with Stockfish");
     await settle();
+    assert.match(compared.textContent, /Private variation/);
+    await t.test("a missed hint retires selected replies and engine results without repeating the comparison", async () => {
+      await click("Analyze position");
+      await act(async () => compared.querySelector(".analysis-pgn a").click());
+      await act(async () => {
+        const field = compared.querySelector(".analysis-pgn textarea");
+        field.value = "8... Bxc3";
+        field.dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+      await settle();
+      const engineCount = () => calls.filter(call => call.path.endsWith("/engine-moves")).length;
+      const before = engineCount();
+      protectedCard = similar.card;
+      await act(async () => poll?.());
+      await settle();
+      assert.equal(Boolean(button("d5 · Distance 6")), false);
+      assert.doesNotMatch(document.body.textContent, /Private variation/);
+      assert.equal(compared.querySelector("textarea"), null);
+      assert.equal(notation(), originalDraft);
+      protectedCard = null;
+      await announce();
+      await settle();
+      assert.ok(button("Edit similar reply"));
+      assert.equal(compared.querySelector(".analysis-pgn textarea").value, "8... Bxc3");
+      assert.doesNotMatch(document.body.textContent, /Private variation/);
+      assert.equal(engineCount(), before);
+      assert.equal(calls.filter(call => call.path.endsWith("/compare")).length, 1);
+    });
+    protectedCard = null;
+    await click("Check both with Stockfish");
+    await settle();
     assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /could not compare/);
     await click("Edit similar reply");
     await settle();
@@ -369,6 +477,18 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     const comparisonDraft = notation(nested());
     const pendingEntry = journal.get("tempo-line-edit:" + dataset);
     assert.ok(pendingEntry);
+    await t.test("nested disclosure rechecks preserve an unresolved save and never redeliver it", async () => {
+      protectedCard = similar.card;
+      await announce();
+      assert.equal(Boolean(nested().querySelector("textarea")), false);
+      assert.equal(notation(), originalDraft);
+      protectedCard = null;
+      await announce();
+      assert.equal(notation(nested()), comparisonDraft);
+      assert.equal(saved.length, 1);
+      assert.equal(journal.get("tempo-line-edit:" + dataset), pendingEntry);
+    });
+    protectedCard = null;
     const heldComparison = holdOpening(similar.card);
     await setHidden(true);
     assert.equal(document.querySelector("textarea"), null, "hide removes both editors' saved routes");

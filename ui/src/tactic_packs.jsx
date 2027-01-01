@@ -1,9 +1,9 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { readViewWithRetry, visibleRead } from "./api.js";
+import { readViewWithRetry, reservedCommand, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { readPracticePlay, usePracticeVisibility, useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -105,7 +105,7 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
   while (!signal.aborted && authorized()) {
     const exact = packDeliveries.get(key);
     if (exact) {
-      observePackDelivery(exact, command, onAccepted, signal);
+      if (!exact.finished) observePackDelivery(exact, command, onAccepted, signal);
       return exact.delivery;
     }
     if (journalPending === false) {
@@ -114,7 +114,8 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
     }
     const busy = recoveryLanes[lane];
     if (busy) {
-      await busy.catch(() => {});
+      if (busy.finished) throw new DOMException("Previous delivery still in progress.", "TimeoutError");
+      await busy.delivery.catch(() => {});
       journalPending = undefined;
       continue;
     }
@@ -128,23 +129,27 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
     const record = { command, reply: null, settled: false, listeners: new Map() };
     packDeliveryRevision += 1;
     observePackDelivery(record, command, onAccepted, signal);
+    const reservation = reservedCommand();
     const delivery = deliverPuzzleCommand("tactics", command, reply => {
       record.reply = reply;
       if (command.kind === "start") rememberAcceptedStart(reply, command);
       for (const accepted of record.listeners.keys()) accepted(reply, command);
-    }).then(reply => {
+    }, undefined, reservation.send).then(reply => {
       record.settled = true;
       parkedPackCommands.delete(key);
       if (command.kind === "move") notePackSettlement(packPlayKey(dataset, play), step);
       return reply;
     }).finally(() => {
+      record.finished = true;
       for (const detach of record.listeners.values()) detach();
-      packDeliveries.delete(key);
-      recoveryLanes[lane] = null;
+      reservation.release(() => {
+        packDeliveries.delete(key);
+        recoveryLanes[lane] = null;
+      });
     });
     record.delivery = delivery;
     packDeliveries.set(key, record);
-    recoveryLanes[lane] = delivery;
+    recoveryLanes[lane] = record;
     return delivery;
   }
 }
@@ -172,7 +177,8 @@ function rememberAcceptedStart(reply, { intent }) {
   const session = savedPackSession();
   if (session?.request === intent.request && session.dataset === intent.dataset &&
       session.revision === intent.revision) {
-    savePackSession({ ...session, play: reply.play, request: null, acceptedRequest: intent.request });
+    savePackSession({ ...session, play: reply.play, request: null, acceptedRequest: intent.request,
+      puzzle: intent.puzzle, practice: intent.practice });
   }
 }
 
@@ -190,6 +196,7 @@ function restoredSelection(saved, catalog) {
 }
 
 export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
+  usePracticeVisibility();
   const [index, setIndex] = useState(null);
   const [indexIssue, setIndexIssue] = useState(null);
   const [theme, setTheme] = useState("hangingPiece");
@@ -263,11 +270,12 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
     setIndex(next);
     return next;
   }
-  async function resume(id, dataset, signal) {
+  async function resume(id, dataset, signal, expected) {
     const observation = observePackSettlement(packPlayKey(dataset, id), signal);
     try {
-      const reply = await readViewWithRetry(`${playsUrl}/${id}`, signal);
-      const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id });
+      const reply = await readPracticePlay(id, signal);
+      const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id,
+        puzzle: expected?.puzzle, practice: expected?.practice });
       if (dataset !== undefined && resumed.dataset !== dataset) {
         const error = new Error("This puzzle belongs to a different Tempo dataset.");
         error.code = "stale_dataset";
@@ -360,7 +368,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
       return contextRead;
     }
     async function readPlay(address, signal) {
-      try { return await resume(address.play, address.dataset, signal); }
+      try { return await resume(address.play, address.dataset, signal, address); }
       catch (error) {
         if (!["stale_attempt", "stale_dataset"].includes(error.code)) throw error;
         return { view: null, deliveries: [] };
@@ -558,7 +566,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
           return;
         }
       } catch (error) {
-        if (!signal.aborted) setPlayIssue({ message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
+        if (!signal.aborted) setPlayIssue({ code: error.code, message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
       } finally {
         if (signal.aborted && claim.step === undefined) claim.step = null;
         finishRead();
@@ -827,7 +835,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
       }
       if (play) {
         for (const { command, delivery } of packMoveDeliveries(play.dataset, play.play)) {
-          if (delivery === recoveryLanes.selected) recoverAfterSettlement(command, delivery);
+          if (delivery === recoveryLanes.selected?.delivery) recoverAfterSettlement(command, delivery);
         }
       }
       if (rescan) rescanRecovery();
@@ -998,6 +1006,12 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
       const saved = await admitPackCommand({ kind: "start", intent });
       const reply = await deliver(saved);
       if (!mounted.current) return;
+      if (reply?.acceptedRequest) {
+        currentView.current = null;
+        setView(null);
+        void restoreAddressedPlay.current?.(reply, null, () => setPendingSuccessor(null));
+        return;
+      }
       setPendingSuccessor(null);
       // The receipt credits Start. Input resumes after reading that play's current view.
       if (reply) void activatePuzzle({ view: reply, verifyStart: true });
@@ -1044,6 +1058,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
     onClick={() => run(indexIssue.retry)}>Retry</button></p>;
   const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
     onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
+  useWithheldResume(overlayOpen ? null : playIssue, playIssue?.retry);
   const playRecovery = playIssue && <p role="alert">{playIssue.message} <button onClick={playIssue.retry}>Retry</button></p>;
   const startRecovery = startIssue && <p role="alert">{startIssue.message} <button onClick={startIssue.retry}>Retry</button></p>;
   const displayedDecision = view && moveDecision(view);

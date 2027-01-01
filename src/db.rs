@@ -67,7 +67,8 @@ const IMPACT_SCHEMA: i32 = 122;
 const EXCHANGE_SCHEMA: i32 = 123;
 const MOTIF_SCHEMA: i32 = 124;
 const PRACTICE_SCHEMA: i32 = 125;
-pub(crate) const SCHEMA: i32 = 126;
+const RANDOM_SCHEMA: i32 = 126;
+pub(crate) const SCHEMA: i32 = 127;
 // Only the stopped migration interprets the predecessor launcher encoding.
 // New issuance persists purpose independently of request and address.
 pub(crate) const PAIR_PURPOSE: &str = "
@@ -92,14 +93,14 @@ fn install_practice_layout(db: &Connection) -> Result<()> {
 fn check_practice_layout(db: &Connection) -> Result<()> {
     let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='drill_miss_receipt'", [], |r| r.get(0))?;
     db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE practice=0 AND closed=0")?;
-    ensure!(sql == PRACTICE_LAYOUT, "Unexpected Drill receipt layout");
+    ensure!(layout_tokens(&sql) == layout_tokens(PRACTICE_LAYOUT), "Unexpected Drill receipt layout");
     Ok(())
 }
 const DRILL_LAYOUT: &str = "CREATE TABLE game_puzzle_drills(play INTEGER PRIMARY KEY REFERENCES lichess_plays(id)) STRICT";
 
 fn check_drill_layout(db: &Connection) -> Result<()> {
     let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='game_puzzle_drills'", [], |r| r.get(0))?;
-    ensure!(sql == DRILL_LAYOUT, "Unexpected game puzzle drill layout");
+    ensure!(layout_tokens(&sql) == layout_tokens(DRILL_LAYOUT), "Unexpected game puzzle drill layout");
     Ok(())
 }
 const EXCHANGE_LAYOUT: &str = include_str!("db/exchange.sql");
@@ -108,7 +109,8 @@ fn check_exchange_layout(db: &Connection) -> Result<()> {
     for statement in EXCHANGE_LAYOUT.trim().split("\n\n") {
         let name = statement.split_whitespace().nth(2).unwrap();
         let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name=?1", [name], |r|r.get(0))?;
-        ensure!(sql == statement.trim_end_matches(';'), "Unexpected exchange layout for {name}");
+        ensure!(layout_tokens(&sql) == layout_tokens(statement.trim_end_matches(';')),
+            "Unexpected exchange layout for {name}");
     }
     Ok(())
 }
@@ -126,7 +128,7 @@ const IMPACT_LAYOUT: &str = include_str!("games/trends/impact.sql");
 
 fn check_impact_layout(db: &Connection) -> Result<()> {
     let schema:String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='trend_impact'", [], |r|r.get(0))?;
-    ensure!(schema == IMPACT_LAYOUT.trim().trim_end_matches(';'), "Unexpected tactical impact layout");
+    ensure!(layout_tokens(&schema) == layout_tokens(IMPACT_LAYOUT.trim().trim_end_matches(';')), "Unexpected tactical impact layout");
     Ok(())
 }
 
@@ -141,7 +143,7 @@ const DEFAULTS_LAYOUT: &str = include_str!("coverage_defaults.sql");
 
 fn check_defaults_layout(db: &Connection) -> Result<()> {
     let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name='coverage_defaults' AND type='table'", [], |r| r.get(0))?;
-    ensure!(Some(sql.as_str()) == DEFAULTS_LAYOUT.split(';').next(), "Unexpected coverage defaults layout");
+    ensure!(layout_tokens(&sql) == layout_tokens(DEFAULTS_LAYOUT.split(';').next().unwrap()), "Unexpected coverage defaults layout");
     Ok(())
 }
 
@@ -154,12 +156,58 @@ fn install_defaults_layout(db: &Connection) -> Result<()> {
 
 const REVIEW_LAYOUT: &str = include_str!("paste_review.sql");
 
+// Compare only the restricted DDL used here. Preserve quoted bytes and
+// token boundaries. Unrecognized syntax fails closed against the owned DDL.
+fn layout_tokens(sql: &str) -> Vec<String> {
+    let mut chars = sql.chars().peekable();
+    let mut tokens = Vec::new();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let mut token = c.to_string();
+        if c == '\'' {
+            for next in chars.by_ref() {
+                token.push(next);
+                if next == '\'' { break; }
+            }
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            while let Some(next) = chars.next_if(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                token.push(next);
+            }
+            token.make_ascii_lowercase();
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
 fn check_review_layout(db: &Connection) -> Result<()> {
-    let mut expected = REVIEW_LAYOUT.split_terminator(';').map(str::trim);
-    for name in ["paste_reviews", "paste_expiry", "paste_turn"] {
-        let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name=? AND tbl_name='paste_reviews'",
-            [name], |r| r.get(0))?;
-        ensure!(Some(sql.as_str()) == expected.next(), "Unexpected review layout for {name}");
+    let table: String = db.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='paste_reviews'",
+        [], |r| r.get(0),
+    )?;
+    ensure!(layout_tokens(&table) == layout_tokens(REVIEW_LAYOUT.split(';').next().unwrap()),
+        "Unexpected review layout for paste_reviews");
+    for (name, column, partial) in [("paste_expiry", "expires", false), ("paste_turn", "turn", true)] {
+        let valid: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('paste_reviews','main')
+                WHERE name=?1 AND origin='c' AND NOT [unique] AND partial=?2)
+             AND (SELECT count(*)=1 AND min(name=?3 AND NOT [desc] AND coll='BINARY')
+                FROM pragma_index_xinfo(?1,'main') WHERE [key])",
+            (name, partial, column), |r| r.get(0),
+        )?;
+        ensure!(valid, "Unexpected review layout for {name}");
+        if partial {
+            let sql: String = db.query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=?1",
+                [name], |r| r.get(0),
+            )?;
+            let tokens = layout_tokens(&sql);
+            let predicate = layout_tokens("WHERE state IN ('running','waiting')");
+            ensure!(tokens.iter().skip_while(|s| *s != "where").eq(predicate.iter()),
+                "Unexpected review predicate for {name}");
+        }
     }
     Ok(())
 }
@@ -349,6 +397,14 @@ pub(crate) fn install_prepared_opening_content(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Stopped migration and fresh creation both run in the caller's transaction.
+fn install_schema_127(db: &Connection) -> Result<()> {
+    trend_upgrade::install_repair_receipts(db)?;
+    db.execute_batch("ALTER TABLE opening_pattern_evidence ADD COLUMN matched_positions TEXT NOT NULL DEFAULT '[]';")?;
+    db.execute_batch(include_str!("retire_inline_opening_labels.sql"))?;
+    Ok(())
+}
+
 fn upgrade_issued_repertoire_labels(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("opening_catalog_study_labels.sql"))?;
     db.execute_batch(include_str!("study_issued_repertoire_labels.sql"))?;
@@ -361,6 +417,19 @@ fn upgrade_drill(db: &Connection) -> Result<()> {
 }
 
 pub(crate) const READ_SETUP_STEPS: u32 = 32_768;
+
+/// Caller termination during setup, distinct from a broken database or
+/// a read that exhausted its own setup budget.
+#[derive(Debug)]
+pub(crate) struct ReadStopped;
+
+impl std::fmt::Display for ReadStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Read setup interrupted")
+    }
+}
+
+impl std::error::Error for ReadStopped {}
 
 pub(crate) struct ReadSetup {
     pub(crate) deadline: Instant,
@@ -386,7 +455,7 @@ impl ReadSetup {
 
     fn resolve_until(&self, db: &Connection, stopped: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
         self.check()?;
-        ensure!(!stopped(), "Read setup interrupted");
+        ensure!(!stopped(), ReadStopped);
         let stop = stopped.clone();
         let deadline = self.deadline;
         let cancelled = self.cancelled.clone();
@@ -402,7 +471,7 @@ impl ReadSetup {
         let result = Database::require_complete_schema(db);
         db.progress_handler(0, None::<fn() -> bool>);
         result?;
-        ensure!(!stopped(), "Read setup interrupted");
+        ensure!(!stopped(), ReadStopped);
         ensure!(self.steps.load(Ordering::Relaxed) < READ_SETUP_STEPS, "Read setup exceeded its VM budget");
         self.check()
     }
@@ -456,7 +525,7 @@ impl Database {
         stopped: impl Fn() -> bool + Clone + Send + 'static,
     ) -> Result<Connection> {
         setup.check()?;
-        ensure!(!stopped(), "Read setup interrupted");
+        ensure!(!stopped(), ReadStopped);
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout.min(setup.deadline.saturating_duration_since(Instant::now())))?;
         Self::configure_connection_policies(&db)?;
@@ -713,6 +782,48 @@ impl Database {
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
         Self::remove_cutoff_fixture(db)?;
         let tx = db.unchecked_transaction()?;
+        // These schema 88/94/99 images predate trend storage altogether.
+        // Drop the projections, including the schema-127 repair scan column,
+        // so the real stopped migration must build them from retained facts.
+        tx.execute_batch(
+            "DROP TABLE main.trend_impact;
+             DROP TABLE main.coverage_defaults;
+             DROP TABLE main.paste_reviews;
+             DROP TABLE main.trend_recheck_stage;
+             DROP TABLE main.trend_pending;
+             DROP TABLE main.trend_repair;
+             DROP TABLE main.trend_daily;
+             DROP TABLE main.trend_fact;
+             DROP TABLE main.trend_coverage;
+             DROP TABLE main.trend_redate;
+             DROP TABLE main.trend_wait;
+             DROP TABLE main.trend_game;
+             DROP TABLE main.trend_head;
+             ALTER TABLE main.opening_pattern_evidence DROP COLUMN matched_positions;
+             DROP TRIGGER main.opening_line_insert;
+             DROP TRIGGER main.opening_catalog_card_insert;
+             DROP VIEW main.current_opening_catalog_reply;",
+        )?;
+        // All three predecessors used the same inline label definitions.
+        // Read the historical DDL without replaying unrelated data backfills.
+        let prior = Self::create(Path::new(":memory:"), MISSED_MATE_REVIEW_SCHEMA)?;
+        for name in [
+            "opening_catalog_study_name", "current_opening_catalog_reply",
+            "opening_line_insert", "opening_catalog_card_insert",
+            "opening_catalog_choice_insert", "opening_catalog_choice_rename",
+        ] {
+            let sql: String = prior.query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE name=?1", [name], |r| r.get(0),
+            )?;
+            tx.execute_batch(&sql)?;
+        }
+        tx.prepare("SELECT study_label FROM main.current_opening_catalog_reply")?;
+        ensure!(!tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='trend_repair')
+                 OR EXISTS(SELECT 1 FROM pragma_table_info('opening_pattern_evidence','main')
+                           WHERE name='matched_positions')",
+            [], |row| row.get::<_, bool>(0),
+        )?, "Rewound predecessor still contains newer migration inputs");
         // These fixtures start at the current schema. Rewind comparison storage
         // too, so the real upgrade must install it on the predecessor image.
         tx.execute_batch(
@@ -1316,9 +1427,12 @@ impl Database {
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
         if version >= MOTIF_SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
         if version >= PRACTICE_SCHEMA { install_practice_layout(&db)?; }
-        if version >= SCHEMA { crate::db::random_index::install(&db)?; }
+        if version >= RANDOM_SCHEMA { crate::db::random_index::install(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
+            if version >= SCHEMA {
+                install_schema_127(&db)?;
+            }
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -1432,14 +1546,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | RANDOM_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | RANDOM_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -3510,7 +3624,7 @@ mod tests {
             )
         };
         let predecessor_tx = db.transaction()?;
-        let (result, _) = catalog::rename_repertoire_in(&predecessor_tx, rename())?;
+        let result = catalog::rename_repertoire_in(&predecessor_tx, rename())?;
         predecessor_tx.commit()?;
         let accepted = serde_json::to_value(result)?;
         assert_eq!(
@@ -4037,6 +4151,99 @@ fn paste_review_upgrade_preserves_schema_119() -> Result<()> {
 
 #[cfg(test)]
 #[test]
+fn integrity_accepts_equivalent_index_layout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("review.db");
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP INDEX paste_expiry; CREATE INDEX paste_expiry ON paste_reviews( expires );
+        DROP INDEX paste_turn; CREATE INDEX paste_turn ON paste_reviews( turn )
+        WHERE state in ( 'running' , 'waiting' );")?;
+    drop(db);
+    let db = Database::init(&path)?;
+    for definition in [
+        "CREATE INDEX paste_expiry ON paste_reviews(expires DESC)",
+        "CREATE INDEX paste_expiry ON paste_reviews(expires COLLATE NOCASE)",
+        "CREATE INDEX paste_expiry ON paste_reviews(expires,turn)",
+        "CREATE INDEX paste_expiry ON paste_reviews(expires) WHERE turn>0",
+        "CREATE UNIQUE INDEX paste_expiry ON paste_reviews(expires)",
+    ] {
+        db.execute_batch(&format!("DROP INDEX paste_expiry; {definition};"))?;
+        assert!(Database::init(&path).is_err(), "{definition}");
+    }
+    db.execute_batch("DROP INDEX paste_expiry; CREATE INDEX paste_expiry ON paste_reviews(expires);
+        DROP INDEX paste_turn; CREATE INDEX paste_turn ON paste_reviews(turn)
+        WHERE state IN ('running','WAITING');")?;
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_rejects_incomplete_trigger() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("trigger.db");
+    let db = Database::init(&path)?;
+    let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='trend_game_changed'", [], |r| r.get(0))?;
+    db.execute_batch(&format!("DROP TRIGGER trend_game_changed; {}", sql.replace("revision+1", "revision + 1")))?;
+    drop(Database::init(&path)?);
+    db.execute_batch("DROP TRIGGER trend_game_changed;
+        CREATE TRIGGER trend_game_changed AFTER UPDATE ON trend_game
+        WHEN OLD.day<>NEW.day OR OLD.complete<>NEW.complete BEGIN
+        UPDATE trend_head SET revision=revision+1; END;")?;
+    drop(db);
+    assert!(Database::init(&path).is_err(), "a revision without coverage transfer is unsafe");
+    assert!(Database::migrate_games(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_migrates_legacy_repair_conservatively() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    let mut db = Database::create(&path, 120)?;
+    let tx = db.transaction()?;
+    for (id, day) in [("legacy", "2026.09.01"), ("old", "2026.08.31")] {
+        crate::games::test_puzzle_game(&tx, id, Some(day))?;
+        let (_, eligible) = crate::game_pipeline::refresh_eligibility(&tx, id, true)?;
+        assert_eq!(eligible, id == "legacy");
+    }
+    tx.execute("INSERT INTO trend_repair(game) VALUES('legacy')", [])?;
+    crate::games::trends::incomplete(&tx, "old")?;
+    tx.commit()?;
+    drop(db);
+    Database::migrate_empty_or_current(&path)?;
+    let mut db = Database::init(&path)?;
+    assert_eq!(Database::version(&db)?, SCHEMA);
+    let tx = db.transaction()?;
+    crate::games::trends::redate(&tx)?;
+    for mates in [true, false] {
+        crate::games::trends::scan(&tx, "legacy", mates, true, std::iter::empty())?;
+    }
+    tx.commit()?;
+    assert_eq!(db.query_row("SELECT count(*) FROM trend_game WHERE failed AND NOT complete", [], |r| r.get::<_,i64>(0))?, 2);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_preserves_schema_121_defaults() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("defaults.db");
+    let db = Database::create(&path, 121)?;
+    db.execute_batch("DROP TABLE coverage_defaults;")?;
+    db.execute_batch(&DEFAULTS_LAYOUT.replace("CHECK(revision>=0)", "CHECK( revision >= 0 )"))?;
+    db.execute("UPDATE coverage_defaults SET revision=17", [])?;
+    drop(db);
+    Database::migrate_games(&path)?;
+    let db = Database::init(&path)?;
+    assert_eq!(Database::version(&db)?, SCHEMA);
+    assert_eq!(db.query_row("SELECT revision FROM coverage_defaults", [], |r| r.get::<_,i64>(0))?, 17);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn impact_upgrade_keeps_review_and_trend_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("previous.db");
@@ -4090,6 +4297,67 @@ fn impact_upgrade_preserves_defaults_and_rejects_incomplete_predecessors() -> Re
 
 #[cfg(test)]
 #[test]
+fn integrity_upgrades_live_impact_and_preserves_coverage() -> Result<()> {
+    use crate::games;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("impact.sqlite");
+    let db = Database::create(&path, IMPACT_SCHEMA)?;
+    let identity = dataset(&db)?;
+    let text = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+    let candidate = games::archive_game(crate::chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
+    let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+        anyhow::bail!("expected an archived game");
+    };
+    db.execute("INSERT INTO trend_impact VALUES(?1,0,2,'e2e4','d2d4',1,'test',12,7.5,0,0)", [&game])?;
+    db.execute("UPDATE coverage_defaults SET revision=29", [])?;
+    assert!(db.prepare("SELECT scan FROM trend_repair").is_err());
+    drop(db);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    Database::migrate_empty_or_current(&path)?;
+    let db = Database::init(&path)?;
+    assert_eq!(Database::version(&db)?, SCHEMA);
+    assert_eq!(dataset(&db)?, identity);
+    db.prepare("SELECT scan FROM trend_repair")?;
+    db.prepare("SELECT matched_positions FROM opening_pattern_evidence")?;
+    assert_eq!(db.query_row("SELECT swing FROM trend_impact WHERE game=?1", [&game], |r|r.get::<_,f64>(0))?, 7.5);
+    assert_eq!(db.query_row("SELECT revision FROM coverage_defaults", [], |r|r.get::<_,i64>(0))?, 29);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_impact_accepts_layout_spacing_but_rejects_weakened_constraint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("layout.sqlite");
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE trend_impact")?;
+    db.execute_batch(&IMPACT_LAYOUT.replace("game TEXT", "game   TEXT"))?;
+    drop(db);
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE trend_impact")?;
+    db.execute_batch(&IMPACT_LAYOUT.replace("BETWEEN 0 AND 10)", "BETWEEN 0 AND 11)"))?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_missing_impact_rolls_back_upgrade() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("incomplete.sqlite");
+    let db = Database::create(&path, IMPACT_SCHEMA)?;
+    db.execute_batch("DROP TABLE trend_impact")?;
+    drop(db);
+    assert!(Database::migrate_games(&path).is_err());
+    let db = Database::open(&path)?;
+    assert_eq!(Database::version(&db)?, IMPACT_SCHEMA);
+    assert!(db.prepare("SELECT scan FROM trend_repair").is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn exchange_upgrade_preserves_impact_schema() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("exchange.db");
@@ -4105,6 +4373,46 @@ fn exchange_upgrade_preserves_impact_schema() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn integrity_exchange_predecessor_retains_projection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exchange-123.sqlite");
+    let prior = Database::create(&path, EXCHANGE_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    check_exchange_layout(&prior)?;
+    assert!(prior.prepare("SELECT scan FROM trend_repair").is_err());
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    let current = Database::init(&path)?;
+    assert_eq!(Database::version(&current)?, SCHEMA);
+    assert_eq!(dataset(&current)?, identity);
+    check_exchange_layout(&current)?;
+    trend_upgrade::check(&current)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_exchange_layout_checks_effects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exchange-layout.sqlite");
+    let db = Database::init(&path)?;
+    let original: String = db.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name='exchange_remove'", [], |r| r.get(0)
+    )?;
+    db.execute_batch("DROP TRIGGER exchange_remove")?;
+    db.execute_batch(&original.replace("WHERE card=old.card", "where card = old.card"))?;
+    drop(db);
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TRIGGER exchange_remove")?;
+    db.execute_batch(&original.replace("WHERE card=old.card", "WHERE 0"))?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
 #[test]
 fn motif_drill_upgrade_keeps_ordinary_practice() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -4117,7 +4425,7 @@ fn motif_drill_upgrade_keeps_ordinary_practice() -> Result<()> {
     )?;
     crate::full_line_store::publish(&tx, &exercise)?;
     let request = "01234567-0123-4567-89ab-0123456789ab";
-    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?.play;
+    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?;
     tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [request])?;
     tx.commit()?;
     let identity = dataset(&prior)?;
@@ -4153,7 +4461,7 @@ fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> 
     let mut launches = Vec::new();
     for n in 0..3 {
         let request = format!("00000000-0000-0000-0000-{n:012}");
-        let play = crate::full_line_store::start_game_practice(&tx, &request, exercise.key(), "v1")?.play;
+        let play = crate::full_line_store::start_game_practice(&tx, &request, exercise.key(), "v1")?;
         tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [&request])?;
         if n == 1 {
             tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
@@ -4286,6 +4594,165 @@ fn random_index_resumes_schema_125_and_tracks_shared_qualification() -> Result<(
     assert_eq!(fork_slots(&db)?, (127,127));
     assert_eq!(shared(&db)?, 1);
     db.execute("DROP TRIGGER random_close_gap", [])?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_drill_layout_effects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drill-layout.sqlite");
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE game_puzzle_drills")?;
+    db.execute_batch(&DRILL_LAYOUT.replace("PRIMARY KEY", "primary   key"))?;
+    drop(db);
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE game_puzzle_drills")?;
+    db.execute_batch(&DRILL_LAYOUT.replace(" REFERENCES lichess_plays(id)", ""))?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_drill_predecessor_preserves_play() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drill-124.sqlite");
+    let mut prior = Database::create(&path, 124)?;
+    let tx = prior.transaction()?;
+    let exercise = crate::full_line::PublishedExercise::from_source(
+        "game-puzzle", "prior-drill", "v1".into(),
+        crate::chess::Route { fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1".into(), moves: vec!["f7e8".into()] },
+    )?;
+    crate::full_line_store::publish(&tx, &exercise)?;
+    let request = "01234567-0123-4567-89ab-0123456789ab";
+    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?;
+    tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
+    tx.commit()?;
+    let identity = dataset(&prior)?;
+    assert!(prior.prepare("SELECT scan FROM trend_repair").is_err());
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    let current = Database::init(&path)?;
+    assert_eq!(Database::version(&current)?, SCHEMA);
+    assert_eq!(dataset(&current)?, identity);
+    assert!(crate::full_line_store::legacy_drill_request(&current, play)?);
+    trend_upgrade::check(&current)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_drill_migration_rejects_missing_table() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for version in [MOTIF_SCHEMA, PRACTICE_SCHEMA, RANDOM_SCHEMA, SCHEMA] {
+        let path = dir.path().join(format!("missing-{version}.sqlite"));
+        let db = Database::create(&path, version)?;
+        let identity = dataset(&db)?;
+        db.execute_batch("DROP TABLE game_puzzle_drills")?;
+        drop(db);
+        assert!(Database::migrate_tactic_storage(&path, &dir.path().join("unused")).is_err());
+        assert!(Database::migrate_games(&path).is_err());
+        let db = Database::open(&path)?;
+        assert_eq!(Database::version(&db)?, version);
+        assert_eq!(dataset(&db)?, identity);
+        assert_eq!(db.prepare("SELECT scan FROM trend_repair").is_ok(), version == SCHEMA);
+        assert!(db.prepare("SELECT * FROM game_puzzle_drills").is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn random_and_practice_layouts_ignore_spacing_and_require_effects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for name in ["drill_miss_receipt", "random_close_gap"] {
+        let path = dir.path().join(name);
+        let db = Database::init(&path)?;
+        let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name=?1", [name], |r| r.get(0))?;
+        let kind = if name == "random_close_gap" { "TRIGGER" } else { "TABLE" };
+        let install = |ddl: &str| db.execute_batch(&format!("DROP {kind} {name};{ddl};"));
+        install(&sql.replace(' ', "   "))?;
+        drop(Database::init(&path)?);
+        let broken = sql.replace("slot>old.slot", "slot<old.slot").replace("UNIQUE(session,incarnation,revision)", "UNIQUE(session,incarnation)");
+        assert_ne!(sql, broken);
+        install(&broken)?;
+        assert!(Database::init(&path).is_err());
+        assert!(Database::migrate_games(&path).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_126_preserves_random_and_receipt_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for damaged in [false, true] {
+        let path = dir.path().join(format!("schema-126-{damaged}.db"));
+        let db = Database::create(&path, RANDOM_SCHEMA)?;
+        let identity = dataset(&db)?;
+        let receipt = r#"{"view":null}"#;
+        db.execute("INSERT INTO opening_command_archive VALUES(41,2,'{}',?1)", [receipt])?;
+        db.execute("UPDATE game_puzzle_random_seed SET game='cursor', ply=7, ready=0", [])?;
+        if damaged {
+            db.execute_batch("DROP TRIGGER random_close_gap")?;
+        }
+        drop(db);
+        let result = Database::migrate_games(&path);
+        if damaged {
+            assert!(result.is_err());
+            let prior = Database::open(&path)?;
+            assert_eq!(Database::version(&prior)?, RANDOM_SCHEMA);
+            assert!(prior.prepare("SELECT scan FROM trend_repair").is_err());
+            assert!(prior.prepare("SELECT matched_positions FROM opening_pattern_evidence").is_err());
+            prior.prepare("SELECT study_label FROM current_opening_catalog_reply")?;
+        } else {
+            result?;
+            Database::migrate_games(&path)?;
+            let current = Database::init(&path)?;
+            assert_eq!(Database::version(&current)?, SCHEMA);
+            current.prepare("SELECT scan FROM trend_repair")?;
+            current.prepare("SELECT matched_positions FROM opening_pattern_evidence")?;
+            assert!(current.prepare("SELECT study_label FROM current_opening_catalog_reply").is_err());
+            check_practice_layout(&current)?;
+            check_drill_layout(&current)?;
+        }
+        let db = Database::open(&path)?;
+        assert_eq!(identity, dataset(&db)?);
+        assert!(db.prepare("SELECT 1 FROM game_puzzle_random_seed WHERE game='cursor' AND ply=7 AND ready=0")?.exists([])?);
+        assert!(db.prepare("SELECT 1 FROM opening_command_archive WHERE run=41 AND revision=2 AND reply=?")?.exists([receipt])?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn random_layout_does_not_require_draw_readiness() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("random-seed.db");
+    let db = Database::init(&path)?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read { table_name: "game_puzzle_random_seed", .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    random_index::check(&db)?;
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let identity = dataset(&db)?;
+    db.execute("DELETE FROM game_puzzle_random_seed", [])?;
+    drop(db);
+    let mut db = Database::init(&path)?;
+    assert_eq!(dataset(&db)?, identity);
+    let input = serde_json::from_value(serde_json::json!({"dataset":identity}))?;
+    let writes = db.total_changes();
+    let error = crate::game_puzzles::random::draw(&mut db, input).err().unwrap();
+    assert!(error.is::<crate::optional_read::Unavailable>(), "{error:#}");
+    assert_eq!(writes, db.total_changes());
+    db.execute_batch("DROP TRIGGER random_close_gap")?;
     drop(db);
     assert!(Database::init(&path).is_err());
     Ok(())

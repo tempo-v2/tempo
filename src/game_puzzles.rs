@@ -3,7 +3,7 @@ use crate::{
     chess::{self, PuzzleTheme, Route},
     full_line::{Branch, PublishedExercise},
     full_line_store,
-    study::{Conflict, FullLineView},
+    study::Conflict,
 };
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Role;
@@ -657,7 +657,24 @@ pub(crate) struct Start {
     misses_only: bool,
 }
 
-pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
+impl Start {
+    pub(crate) fn dataset(&self) -> &str {
+        &self.dataset
+    }
+
+    pub(crate) fn request(&self) -> &str {
+        &self.request
+    }
+}
+
+
+#[cfg(test)]
+pub(crate) fn start(db: &mut Connection, input: Start) -> Result<crate::study::FullLineView> {
+    let play = accept_start(db, input)?;
+    full_line_store::resume_tactics(db, play)
+}
+
+pub(crate) fn accept_start(db: &mut Connection, input: Start) -> Result<i64> {
     ensure!(
         input.practice
             && input.puzzle.len() <= 100
@@ -685,7 +702,7 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
             &input.revision,
         )?
         .ok_or(Conflict::Attempt)?;
-        ensure!(full_line_store::legacy_drill_request(&tx, prior.play)? == input.misses_only, Conflict::Submission);
+        ensure!(full_line_store::legacy_drill_request(&tx, prior)? == input.misses_only, Conflict::Submission);
         return Ok(prior);
     }
     let current: bool = tx.query_row(
@@ -696,21 +713,21 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         |row| row.get(0),
     )?;
     ensure!(current, Conflict::PuzzleChanged);
-    let view = full_line_store::start_game_practice(
+    let play = full_line_store::start_game_practice(
         &tx,
         &input.request,
         &input.puzzle,
         &input.revision,
     )?;
     if input.misses_only {
-        tx.execute("INSERT INTO game_puzzle_drills(play) VALUES (?1)", [view.play])?;
+        tx.execute("INSERT INTO game_puzzle_drills(play) VALUES (?1)", [play])?;
     }
     tx.execute(
         "INSERT INTO game_puzzle_launches VALUES (?1)",
         [&input.request],
     )?;
     tx.commit()?;
-    Ok(view)
+    Ok(play)
 }
 
 struct StudyPublication {

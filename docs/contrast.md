@@ -112,8 +112,18 @@ an open note if its position matches either issued board, ignoring move clocks.
 Unrelated notes remain available. Grading restores access without reopening
 the editor.
 
+Visible graded manual practice rechecks the original address with POST
+`/api/study/contrast/practice/view` on Study changes, return to visibility
+and five seconds after each read. This endpoint only resumes a retained
+request. It cannot issue, grade or write. A missing or mismatched identity
+returns 409, a withheld pair returns 409 opening_answer_withheld and a
+closed pair returns null in the contrast field. Hide obsolete answers,
+retain unresolved commands and restore only a matching authorized pair.
+One optional slot reserved before JSON extraction has no queue, an 8 KiB input limit, a 250 ms total deadline,
+two million SQLite steps and a 2 MiB reply limit.
+
 Study returns a positive opaque attempt id and a boolean practice flag
-from the stored purpose set by the issuing operation. Schema 125 backfills
+from the stored purpose set by the issuing operation. Schema 127 backfills
 purpose once from the previous request association. Request identifiers
 only address resumption. The browser checks this flag against
 the caller and journals commands separately per dataset and mode. Commands

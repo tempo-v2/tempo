@@ -73,6 +73,7 @@ test("mounted Masters results remain available before profile confirmation and w
       return stall(request.signal);
     }
     if (path === "/api/openings/maia") return Promise.resolve(Response.json({ kind: "unavailable" }));
+    if (path === "/api/openings/consistency/disclosure") return Promise.resolve(Response.json({ dataset: "A", disclosure_basis: "open" }));
     if (path === "/api/openings/similar-moves") return Promise.resolve(Response.json({ status: "ranked", moves: [] }));
     return masters;
   });
@@ -94,7 +95,7 @@ test("mounted Masters results remain available before profile confirmation and w
     await act(async () => releaseMasters(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] })));
     await act(async () => root.render(createElement(Analysis, { ...props, dataset: "A" })));
     await settleSources();
-    assert.deepEqual(paths.slice(-2), ["/api/openings/similar-moves", "/api/openings/explorer"]);
+    assert.deepEqual(paths.slice(3), ["/api/openings/consistency/disclosure", "/api/openings/explorer", "/api/openings/similar-moves"]);
     assert.match(document.body.textContent, /16 games/);
     assert.match(document.body.textContent, /White \/ Draw \/ Black: 56\.3% \/ 31\.3% \/ 12\.5%/);
   } finally {
@@ -488,18 +489,23 @@ test("a replacement retains exactly its original continuation across tabs", asyn
   }
 });
 
-test("Stockfish continuation waits for explicit preview, then delivers only the chosen line", async t => {
+test("Stockfish continuation waits for explicit preview, then delivers only the chosen line", t => previewLine(t));
+test("mounted Stockfish continuation holds physical requests across remount", t => previewLine(t, true));
+
+async function previewLine(t, hold = false) {
   const { StockfishContinuation } = await analysisModule("stockfish_continuation");
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
   const board = new Chess();
   const requests = [];
+  const gate = Promise.withResolvers();
   const used = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
     assert.equal(path, "/api/openings/engine-moves");
     const body = JSON.parse(request.body);
     requests.push(body);
+    if (hold && requests.length === 1) await gate.promise;
     return Response.json({ status: "ranked", first_moves: [new Chess(body.fen).moves({ verbose: true })[0].lan] });
   });
   const click = label => act(async () => {
@@ -512,13 +518,23 @@ test("Stockfish continuation waits for explicit preview, then delivers only the 
     await click("Build a line with Stockfish");
     assert.equal(requests.length, 0);
     await click("Preview Stockfish continuation");
+    if (hold) {
+      for (const key of [1,2]) {
+        await act(async () => root.render(createElement(StockfishContinuation, { key, board, onUseLine: moves => used.push(moves) })));
+        await click("Build a line with Stockfish");
+        await click("Preview Stockfish continuation");
+      }
+      assert.equal(requests.length, 1, "superseded continuations cannot overlap a held engine delivery");
+      await act(async () => gate.resolve());
+      assert.equal(requests[1].fen, board.fen());
+    }
     assert.equal(requests[0].fen, board.fen());
     assert.equal(used.length, 0);
     await click("Use this continuation");
     assert.equal(used.length, 1);
-    assert.equal(used[0].length, requests.length);
-  } finally { await act(async () => root.unmount()); }
-});
+    assert.equal(used[0].length, requests.length - (hold ? 1 : 0));
+  } finally { gate.resolve(); await act(async () => root.unmount()); }
+}
 
 test("mounted move analysis publishes incremental depth, sorts by practice turn, and bounds streamed frames", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
@@ -725,6 +741,7 @@ test("visible Maia and Similar moves retry independently until ready and retire 
       if (human === 6) return Response.json({ kind: "ready", probabilities: { e2e4: 1 } });
       return Response.json({ kind: "busy" });
     }
+    if (path === "/api/openings/consistency/disclosure") return Response.json({ dataset: props.dataset, disclosure_basis: "open" });
     if (path === "/api/openings/similar-moves") {
       similar++;
       if (similar === 1) return Response.json({}, { status: 503 });
@@ -781,3 +798,106 @@ test("visible Maia and Similar moves retry independently until ready and retire 
   await tick(30000);
   assert.equal(human, 9);
 });
+
+test("mounted analysis retains physical provider slots across remounts", async t => {
+  const { useOpeningAnalysis } = await analysisModule();
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT:true });
+  const root = createRoot(document.querySelector("main"));
+  const game = new Chess();
+  const props = { game, route:{fen:game.fen(),moves:[]}, dataset:"A",
+    book:{id:"opening",color:"white"}, next:[], onScopedDatasetChanged() {} };
+  function Consumer() {
+    useOpeningAnalysis(props);
+    return null;
+  }
+  const gates = new Map(["engine-moves","maia","masters","explorer","similar-moves"]
+    .map(name => [name, Promise.withResolvers()]));
+  const signals = new Map([...gates.keys()].map(name => [name, []]));
+  const counts = () => Object.fromEntries([...signals].map(([name,calls]) => [name,calls.length]));
+  const expected = n => Object.fromEntries([...signals.keys()].map(name => [name,n]));
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    const name = new URL(path, "http://tempo.test").pathname.split("/").pop();
+    if (name === "disclosure") return Response.json({dataset:"A", disclosure_basis:"open"});
+    const calls = signals.get(name);
+    calls.push(options.signal);
+    if (calls.length === 1) await gates.get(name).promise;
+    return Response.json({kind:"ready",status:"ranked", moves:[], probabilities:{}});
+  });
+  try {
+    for (let key = 0; key < 3; key++) {
+      await act(async () => root.render(createElement(Consumer, {key})));
+      await settleSources();
+      if (!key) assert.deepEqual(counts(), expected(1));
+    }
+    assert.deepEqual(counts(), expected(1), "an analysis remount cannot overlap unresolved sources");
+    for (const calls of signals.values()) assert.equal(calls[0].aborted, true);
+    await act(async () => gates.get("maia").resolve());
+    assert.deepEqual(counts(), { ...expected(1), maia:2 }, "independent source progresses");
+    await act(async () => { for (const gate of gates.values()) gate.resolve(); });
+    assert.deepEqual(counts(), expected(2), "only the current mount resumes");
+  } finally {
+    await act(async () => root.unmount());
+    for (const gate of gates.values()) gate.resolve();
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+for (const reason of ["HTTP error", "unexpected type", "late Stockfish", "late Masters",
+  "interrupted Stockfish", "interrupted Masters"]) {
+  test("mounted analysis holds the discarded response through cancellation for " + reason, async t => {
+    const { useOpeningAnalysis } = await analysisModule();
+    const { document, window } = parseHTML("<html><body><main></main></body></html>");
+    Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT:true });
+    const root = createRoot(document.querySelector("main"));
+    const game = new Chess();
+    const masters = reason.endsWith("Masters");
+    const late = reason.startsWith("late");
+    const headers = Promise.withResolvers(), cleanup = Promise.withResolvers();
+    let calls = 0, cancelled = 0, pending = 0, peak = 0, retry, stream;
+    function Consumer() {
+      const { sources } = useOpeningAnalysis({ game, route:{fen:game.fen(),moves:[]} });
+      retry = (masters ? sources.masters : sources.stockfish).retry;
+      return null;
+    }
+    t.mock.method(globalThis, "fetch", async path => {
+      const route = new URL(path, "http://tempo.test").pathname;
+      if (route !== (masters ? "/masters" : "/api/openings/engine-moves")) {
+        return Response.json({kind:"ready",status:"ranked", moves:[], probabilities:{}});
+      }
+      calls++;
+      peak = Math.max(peak, ++pending);
+      if (calls > 1) {
+        pending--;
+        return Response.json({white:0,draws:0,black:0,moves:[]});
+      }
+      if (late) await headers.promise;
+      return new Response(new ReadableStream({
+        start(controller) { stream = controller; },
+        async cancel() { cancelled++; await cleanup.promise; pending--; },
+      }), { status:reason === "HTTP error" ? 503 : 200,
+        headers:{"Content-Type":reason.endsWith("Stockfish") ? "application/x-ndjson" : "application/json"} });
+    });
+    try {
+      await act(async () => root.render(createElement(Consumer)));
+      await settleSources();
+      assert.equal(calls, 1);
+      await act(async () => retry());
+      await act(async () => headers.resolve());
+      await settleSources();
+      assert.deepEqual({calls,cancelled,pending,peak}, {calls:1,cancelled:1,pending:1,peak:1});
+      await act(async () => cleanup.resolve());
+      assert.deepEqual({calls,pending,peak}, {calls:2,pending:0,peak:1});
+    } finally {
+      await act(async () => root.unmount());
+      headers.resolve();
+      cleanup.resolve();
+      if (!cancelled) stream?.close();
+      delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      delete globalThis.document;
+      delete globalThis.window;
+    }
+  });
+}

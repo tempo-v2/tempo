@@ -23,6 +23,21 @@ pub(crate) async fn prepare_controlled_before<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, ApiError> {
+    let permit = slots.clone().try_acquire_owned().map_err(|_| busy())?;
+    prepare_reserved_before(permit, busy, deadline, shutdown, work).await.map(|(_, value)| value)
+}
+
+// A receive-to-release read can already own a physical worker. Move its
+// permit into the blocking task, including when the HTTP waiter detaches.
+pub(crate) async fn prepare_reserved_before<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    busy: fn() -> ApiError,
+    deadline: Instant,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl FnOnce(Arc<dyn Fn() -> bool + Send + Sync>, &std::sync::atomic::AtomicBool) -> Result<T>
+    + Send
+    + 'static,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, T), ApiError> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Cancel {
@@ -37,12 +52,10 @@ pub(crate) async fn prepare_controlled_before<T: Send + 'static>(
         }
     }
 
-    let permit = slots.clone().try_acquire_owned().map_err(|_| busy())?;
     let flag = Arc::new(AtomicBool::new(false));
     let worker_flag = flag.clone();
     let worker_shutdown = shutdown.clone();
     let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let cancellation = worker_flag.clone();
         let stopped = Arc::new(move || {
             cancellation.load(Ordering::Relaxed)
@@ -58,7 +71,7 @@ pub(crate) async fn prepare_controlled_before<T: Send + 'static>(
         if stopped() {
             return Err(busy());
         }
-        result.map_err(ApiError)
+        result.map(|value| (permit, value)).map_err(ApiError)
     });
     let _cancel = Cancel {
         flag,

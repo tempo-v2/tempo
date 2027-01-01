@@ -88,13 +88,74 @@ position analysis remain available if a report fails.
 Spar only checks confirmed exact mate-in-one opportunities in v1. The pure
 Chess proof enumerates every legal mating root. Evidence is keyed by game,
 ply, canonical position, played move and algorithm version. The UI starts
-at most one optional evidence request after a committed learner move. A
+at most one optional evidence request after a newly committed learner move.
+Retrying an uncertain receipt refreshes the game without offering evidence. A
 busy lane drops disposable work and the report can check missing positions.
 The report caps scanning at 128 plies and declares partial results or
 unavailable status. Legacy exact mate-in-one and repertoire comparison reports remain available independently of the richer review described below.
 The existing Games publication path can create Study work, so Spar retains
 its own games and evidence. No archive import, Study attempt, Queue
 membership, Learning transition or puzzle publishing is part of Spar.
+
+Before returning a saved repertoire report or publishing a fresh one, Spar
+identifies the compared positions within the first 128 committed plies.
+The learner verdict covers that side through its first departure. An opponent
+membership verdict covers the exact prefix through the last comparison.
+No departure covers all compared moves. An unknown verdict confirms no
+move. Independently, every reported exact mate contributes its position,
+including when both repertoire results are unknown. Later unassessed
+positions do not block access. Application composition checks against current
+Study disclosure facts in the same read snapshot. A matching position
+withholds the report with HTTP 409 and `opening_answer_withheld`, including
+when a no-departure verdict would confirm a move. Fresh publication checks
+the same positions again inside the addressed writer transaction. When a
+competing report wins publication, the caller makes one fresh read of the
+winner under the original deadline and checks its own compared positions.
+A missing winner or exhausted deadline yields unavailable. A saved
+report survives withholding and reads resume after settlement without a
+write. Played-move replay stays available. Game receipts and replay omit
+the line length, saved moves, free-play indicator, model provenance and
+departure verdict. Only the stored game needs those facts for gameplay. This
+projection also applies to old receipts without rewriting stored records.
+
+A separate read with departure=true checks the addressed finished game's
+issued line through the first departure or the last matched move, up to
+64 plies. A match with a blind position withholds only this note. The list
+checks each of up to 51 lines independently and keeps the name, revision
+and game choices available even when the moves cannot be shown. An open
+editor retains its draft privately until the same revision and moves are
+authorized again. The list and note subscribe to Study changes and recheck
+every three seconds while visible. Neither read starts a review.
+
+When the line extends past the fixed eight-ply exclusion, the engine's
+coverage numbers can confirm the matched prefix. Check through departure
+or the last played line move even when there are no highlights.
+Engine status checks its own six selected moments and the positions
+before each move in returned mate, material and engine lines. The reader
+checks cancellation during replay and permits up to 1,024 positions across
+the selected proofs. A match withholds this status independently of the
+repertoire report. Status reads cannot start a job or mutate a game.
+
+## Retained report bounds
+
+The legacy report and the engine review status both encode the HTTP body
+under the optional reader slot, cancellation signal, deadline and 2 MiB
+JSON cap. Publication reuses the encoded legacy bytes. SQL checks byte
+length before returning any stored report or report-side game payload
+(2 MiB each), exact mate evidence (16 KiB per ply, up to 128 plies) or
+engine observation (256 KiB per ply, up to 128 plies). The observation
+limit allows four 64 KiB companion frames for the combined evaluation,
+mate, material and metadata fields. Oversized material yields unavailable
+and remains stored. No recomputation or replacement occurs on that error.
+
+The legacy endpoint normally uses one snapshot with two million SQLite
+steps. A publication conflict allows exactly one additional addressed
+snapshot with the same per-read cap, at most four million reader steps
+total. Both reads, their encodings and the single optional write share
+the original 250 ms deadline. The writer still has at most 25 ms and one
+addressed game, one insert attempt and the current disclosure authorization.
+A saved hit needs no writer. Engine status and evidence each have one
+reader budget. Evidence returns a fixed completion acknowledgment.
 
 ## UI operation scope
 
@@ -112,8 +173,18 @@ delivery failure the page rereads the game before retry. For a visible active
 opponent turn, the browser retries automatically after 1, 2, 4, 8 and then
 10 seconds per unavailable outcome. It retains one exact command identity
 for each continuous retry loop scoped to the dataset/game/revision, and at
-most one delivery and one retry timer. A
-hidden page pauses new work; interrupted delivery is reconciled on return.
+most one delivery and one retry timer. Hiding pauses new work. Returning
+first reloads the game through a separate read so an already committed
+move is visible even if the old response has yet to arrive. This includes
+returning during a retry delay. Keep the original deadline for that turn
+and wait only the remaining time after a successful unchanged reload.
+If that read fails, stop retries and offer saved game recovery. The
+opponent command has a 12-second client deadline. Across visibility changes,
+timeouts and remounts the whole page admits just one physical opponent
+fetch including its decoder. A busy retry waits for the next visible
+backoff and rechecks the current game. Evidence has its own three-second
+attempt and slot. Drop an offer if an earlier one is still settling, even
+from another game. Neither slot gates a learner move, Finish or game reload.
 A changed revision, completed game, pending learner command, or leaving the
 game cancels the loop. If an uncertain outcome cannot be reconciled, the
 stale board closes until the saved game is refreshed. Finish remains
@@ -124,6 +195,14 @@ panel is present during play. Disposable list/replay/report/model deliveries
 are aborted on scope departure. Physical model admission is retained
 until the subprocess exits.
 
+A visible finished game rechecks both reports independently by dataset, game and
+revision three seconds after each delivery. A Study change hint or visibility
+loss clears the report and cancels its delivery. Returning to the page or
+receiving a hint while visible requests fresh authorization. There is one
+in-flight delivery and one timer per report. A refusal clears only the continuation
+supplied by that report. Leaving the game removes the listener,
+timer and channel. A late response cannot restore a withheld verdict.
+
 
 ## Rich review
 
@@ -133,8 +212,13 @@ observations. The legacy repertoire comparison and exact mate-in-one report
 remain independent. The review job can be offered one already committed ply
 during play; its results are hidden until the game settles. It admits one physical background job, with no queued active-ply work and one
 finished-game wait slot bounded to six seconds. Application composition offers
-work only after the original Spar command acceptance has returned its receipt. The browser can reopen a
-retained finished game, read its last generation and retry a partial generation.
+work only on the first successful Spar command commit. An exact receipt
+replay returns the saved response without offering another review or taking
+a report slot. If the process exits after acceptance but before automatic
+review, the explicit finished-game review starts from saved observations.
+Reopening a finished game reads its saved generation. With no prior
+generation, choose **Start analysis**. A pending review is polled without
+a second start. Choose **Retry analysis** to retry a partial generation.
 An exact retry names the generation to prevent duplicate starts. A process
 restart interrupts a pending generation and the next explicit start continues
 from the saved observations. Active-game observations fence against the exact

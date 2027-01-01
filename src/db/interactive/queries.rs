@@ -168,20 +168,44 @@ query!(
         catalog::repertoire(&snapshot, &id, &color)
     }
 );
-query!(
-    preview_opening_miss,
-    opening_miss::Preview,
-    Value,
-    OpeningMissPreview,
-    opening_miss::preview
-);
-query!(
-    opening_miss_receipt,
-    (String, String),
-    Value,
-    OpeningMissReceipt,
-    |db, (dataset, request)| opening_miss::receipt(db, &dataset, &request)
-);
+// Miss delivery can replay a retained prefix outside SQLite. Keep the
+// reader's original cancellation and deadline checks alive for every ply.
+pub(crate) struct MissRead<Input> {
+    database: PathBuf,
+    lane: Reader,
+    read: fn(&rusqlite::Transaction<'_>, Input, &[String], &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<Value>,
+}
+
+impl<Input: Send + 'static> MissRead<Input> {
+    pub(crate) async fn execute(&self, input: Input) -> anyhow::Result<Vec<u8>> {
+        self.admitted(optional_read::Admission::new(self.lane, self.lane.deadline())?, input).await
+    }
+
+    pub(crate) async fn admitted(&self, admission: optional_read::Admission, input: Input) -> anyhow::Result<Vec<u8>> {
+        let read = self.read;
+        admission.project(self.database.clone(), optional_read::VM_BUDGET, move |db, stopped| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            read(&tx, input, &withheld, &|| {
+                anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                Ok(())
+            })
+        }, optional_read::encode).await
+    }
+}
+
+pub(crate) fn preview_opening_miss(database: PathBuf) -> MissRead<opening_miss::Preview> {
+    MissRead { database, lane: Reader::OpeningMissPreview, read: opening_miss::preview_in }
+}
+
+pub(crate) fn opening_miss_receipt(database: PathBuf) -> MissRead<(String, String)> {
+    MissRead { database, lane: Reader::OpeningMissReceipt,
+        read: |tx, (dataset, request), withheld, check| {
+            opening_miss::disclosed_receipt(tx, &dataset, &request, withheld, check)
+        },
+    }
+}
+
 query!(
     opening_priority_status,
     (String, i64),
@@ -203,13 +227,50 @@ query!(
     OpeningSettings,
     |db, ()| db::Database::with_read_snapshot(db, |tx| crate::learning_store::settings(tx))
 );
-query!(
-    tactics,
-    String,
-    Vec<catalog::Tactic>,
-    Tactics,
-    |db, after| catalog::personal_tactics(db, &after)
-);
+pub(crate) struct PersonalTactics(PathBuf);
+
+pub(crate) fn tactics(database: PathBuf) -> PersonalTactics {
+    PersonalTactics(database)
+}
+
+impl PersonalTactics {
+    pub(crate) async fn execute(&self, after: String, selected: Option<String>) -> anyhow::Result<Vec<u8>> {
+        optional_read::read_until(Reader::Tactics, self.0.clone(), move |db, stopped| {
+            let snapshot = db.transaction()?;
+            let rows = match selected {
+                Some(id) => {
+                    anyhow::ensure!(after.is_empty() && id.len() <= 256, "Invalid puzzle selection");
+                    catalog::personal_preview(&snapshot, &id)?
+                }
+                None => catalog::personal_tactics(&snapshot, &after)?,
+            };
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let hidden = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
+            let basis = crate::opening_disclosure::basis(&hidden);
+            let check = || {
+                anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                Ok(())
+            };
+            let mut page = Vec::with_capacity(rows.len());
+            for puzzle in rows {
+                check()?;
+                let mut row = if crate::chess::route_crosses_positions(&puzzle.route, &hidden, &check)? {
+                    json!({"id": puzzle.id, "withheld": true})
+                } else {
+                    serde_json::to_value(puzzle)?
+                };
+                if !hidden.is_empty() {
+                    row["disclosure_basis"] = json!(basis);
+                }
+                page.push(row);
+            }
+            Ok(page)
+        }).await
+    }
+}
+
 fn dataset_view(db: &mut rusqlite::Connection, (): ()) -> anyhow::Result<Value> {
     Ok(json!({"dataset":db::dataset(db)?}))
 }
@@ -243,6 +304,29 @@ impl ApplicationContextQuery {
         ).await
     }
 }
+
+pub(crate) async fn contrast_practice_view(
+    database: PathBuf,
+    admission: optional_read::Admission,
+    input: Value,
+) -> anyhow::Result<Vec<u8>> {
+    admission
+        .project(
+            database,
+            optional_read::VM_BUDGET,
+            move |db, _| {
+                let snapshot = db.transaction()?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot);
+                match crate::contrast::practice(&snapshot, input, withheld)? {
+                    crate::contrast::Practice::Resume(view) => Ok(view),
+                    crate::contrast::Practice::Start(_) => Err(crate::contrast::Conflict.into()),
+                }
+            },
+            optional_read::encode,
+        )
+        .await
+}
+
 query!(capture_context, (), Value, CaptureContext, dataset_view);
 query!(
     pack_index,
@@ -279,20 +363,23 @@ query!(
     LichessPlays,
     |db, after| full_line_store::pending(db, after)
 );
-query!(
-    pack_resume,
-    i64,
-    crate::study::FullLineView,
-    LichessPlays,
-    |db, play| full_line_store::resume_tactics(db, play)
-);
-query!(
-    book_miss_status,
-    book_miss::StatusQuery,
-    Value,
-    BookMissStatus,
-    |db, input| book_miss::status(db, input)
-);
+pub(crate) struct PackResume(pub(crate) PathBuf);
+
+impl PackResume {
+    pub(crate) async fn execute(&self, play: i64) -> anyhow::Result<Vec<u8>> {
+        optional_read::read_until(Reader::LichessPlays, self.0.clone(), move |db, stopped| {
+            let tx = db.transaction()?;
+            let view = full_line_store::resume_tactics(&tx, play)?;
+            crate::study_disclosure::check_play(&tx, &view, stopped)?;
+            Ok(view)
+        }).await
+    }
+}
+
+pub(crate) fn book_miss_status(database: PathBuf) -> MissRead<book_miss::StatusQuery> {
+    MissRead { database, lane: Reader::BookMissStatus, read: book_miss::status }
+}
+
 query!(book_miss_settings, (), Value, BookMissSettings, |db, ()| {
     book_miss::settings(db)
 });
@@ -324,36 +411,90 @@ impl GamesArchive {
         .await
     }
 }
-query!(
-    fork_review,
-    games::fork_review::Filter,
-    games::fork_review::Page,
-    ForkReview,
-    games::fork_review::browse
-);
+
+pub(crate) struct ReportRead<Input, Output> {
+    database: PathBuf,
+    lane: Reader,
+    read: fn(&rusqlite::Connection, Input) -> anyhow::Result<Output>,
+}
+
+impl<Input, Output> ReportRead<Input, Output>
+where
+    Input: Send + 'static,
+    Output: games::report_positions::Report + serde::Serialize + 'static,
+{
+    pub(crate) async fn execute(&self, input: Input) -> anyhow::Result<Vec<u8>> {
+        let read = self.read;
+        optional_read::read_until(self.lane, self.database.clone(), move |db, stopped| {
+            let snapshot = db.transaction()?;
+            let report = read(&snapshot, input)?;
+            if report.addresses().next().is_some() {
+                let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
+                let affected = games::report_positions::intersects(
+                    &snapshot,
+                    report.addresses(),
+                    &withheld,
+                    &|| {
+                        anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                        Ok(())
+                    },
+                )?;
+                anyhow::ensure!(!affected, crate::opening_disclosure::OpeningAnswerWithheld);
+            }
+            Ok(report)
+        })
+        .await
+    }
+}
+
+pub(crate) fn fork_review(
+    database: PathBuf,
+) -> ReportRead<games::fork_review::Filter, games::fork_review::Page> {
+    ReportRead {
+        database,
+        lane: Reader::ForkReview,
+        read: games::fork_review::browse,
+    }
+}
+
+pub(crate) fn tactical_opportunities(
+    database: PathBuf,
+) -> ReportRead<games::trends::Page, games::trends::Opportunities> {
+    ReportRead {
+        database,
+        lane: Reader::TacticalOpportunities,
+        read: games::trends::opportunities,
+    }
+}
+
+pub(crate) fn missed_tactics(
+    database: PathBuf,
+) -> ReportRead<games::missed_tactics::Query, games::missed_tactics::Page> {
+    ReportRead {
+        database,
+        lane: Reader::MissedTactics,
+        read: games::missed_tactics::browse,
+    }
+}
+
+pub(crate) fn better_captures(
+    database: PathBuf,
+) -> ReportRead<(String, games::better_captures::Query), games::better_captures::Review> {
+    ReportRead {
+        database,
+        lane: Reader::BetterCaptures,
+        read: |db, (id, query)| games::better_captures::read(db, id, query),
+    }
+}
+
 query!(tactical_trends, games::trends::Query, Value, TacticalTrends, games::trends::browse);
 query!(tactical_impact, games::trends::impact::Query, Value, TacticalImpact, games::trends::impact::browse);
-query!(tactical_opportunities, games::trends::Page, Value, TacticalOpportunities, games::trends::opportunities);
-query!(
-    missed_tactics,
-    games::missed_tactics::Query,
-    games::missed_tactics::Page,
-    MissedTactics,
-    games::missed_tactics::browse
-);
 query!(
     tactic_scan_status,
     crate::game_pipeline::TacticStatusQuery,
     crate::game_pipeline::TacticStatus,
     TacticScanStatus,
     crate::game_pipeline::tactic_scan_status
-);
-query!(
-    better_captures,
-    (String, games::better_captures::Query),
-    games::better_captures::Review,
-    BetterCaptures,
-    |db, (id, query)| games::better_captures::read(db, id, query)
 );
 query!(
     read_game,
@@ -374,7 +515,11 @@ query!(
     (game_feedback::Pair, game_feedback::ReadQuery),
     game_feedback::View,
     GameFeedback,
-    |db, (pair, query)| game_feedback::read(db, pair, query)
+    |db, (pair, query)| {
+        let tx = db.transaction()?;
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        game_feedback::read(&tx, &withheld, pair, query)
+    }
 );
 query!(job_views, (), Vec<jobs::JobView>, GamesStatus, |db, ()| {
     job_store::views(db)
@@ -403,13 +548,60 @@ query!(
     |db, ()| opening_playback::read(db)
 );
 
-query!(
-    capture_receipt,
-    (String, String),
-    Option<Value>,
-    CaptureReceipt,
-    |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
-);
+pub(crate) struct CaptureReceipt(PathBuf);
+
+pub(crate) fn capture_receipt(database: PathBuf) -> CaptureReceipt {
+    CaptureReceipt(database)
+}
+
+impl CaptureReceipt {
+    pub(crate) async fn recover(&self, request: String, dataset: String) -> anyhow::Result<Vec<u8>> {
+        let deadline = Reader::CaptureReceipt.deadline();
+        let (dataset, receipt) = optional_read::project_before(
+            Reader::CaptureReceipt,
+            self.0.clone(),
+            deadline,
+            optional_read::VM_BUDGET,
+            move |db, _| {
+                let tx = db.transaction()?;
+                let receipt = crate::tactic_capture::recover(&tx, &dataset, &request)?;
+                Ok((dataset, receipt))
+            },
+            |value, _, _| Ok(value),
+        ).await?;
+        match receipt {
+            Some(reply) => Ok(self.deliver(dataset, reply, deadline).await),
+            None => Ok(b"null".to_vec()),
+        }
+    }
+
+    /// Authorize only the immutable receipt's optional puzzle in a fresh
+    /// snapshot. Neither writer nor receipt recovery waits on a Study read
+    /// to establish acceptance. A failed projection still settles the journal.
+    pub(crate) async fn deliver(&self, dataset: String, receipt: crate::tactic_capture::Receipt, deadline: std::time::Instant) -> Vec<u8> {
+        let held = json!({"request":receipt.request, "id":receipt.id, "withheld":true});
+        optional_read::project_before(
+            Reader::Tactics,
+            self.0.clone(),
+            deadline.min(Reader::Tactics.deadline()),
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                anyhow::ensure!(db::dataset(&tx)? == dataset, optional_read::Unavailable);
+                let reply = receipt.detail(&tx)?;
+                let route: crate::chess::Route = serde::Deserialize::deserialize(&reply["puzzle"]["route"])?;
+                let hidden = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                let affected = crate::chess::route_crosses_positions(&route, &hidden, &|| {
+                    anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                    Ok(())
+                })?;
+                anyhow::ensure!(!affected, crate::study_disclosure::OpeningAnswerWithheld);
+                Ok(reply)
+            },
+            optional_read::encode,
+        ).await.unwrap_or_else(|_| held.to_string().into_bytes())
+    }
+}
 
 query!(random_game_puzzle, crate::game_puzzles::random::Draw, crate::game_puzzles::random::Reply,
        RandomGamePuzzle, crate::game_puzzles::random::draw);
@@ -482,6 +674,25 @@ mod tests {
         S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>,
     {
         Ok(routes.call(request).await?)
+    }
+
+    #[tokio::test]
+    async fn pack_resume_admits_the_full_interactive_budget() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("resume.sqlite3");
+        let _db = crate::Database::init(&path)?;
+        // Observe deadline construction and admission, before any queue wait.
+        // The addressed play need not exist for admission to run.
+        let (start, admission) = optional_read::READ_BUDGET.scope(Default::default(), async {
+            let _ = PackResume(path).execute(1).await;
+            optional_read::READ_BUDGET.with(|probe| *probe.borrow())
+        }).await;
+        let (Reader::LichessPlays, now) = start.context("PackResume bypassed reader deadline")?
+            else { anyhow::bail!("Wrong deadline owner") };
+        let (Reader::LichessPlays, deadline) = admission.context("Missing admission")?
+            else { anyhow::bail!("Wrong reader") };
+        assert_eq!(deadline - now, std::time::Duration::from_millis(750));
+        Ok(())
     }
 
     #[test]

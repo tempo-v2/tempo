@@ -528,35 +528,43 @@ async fn prepare_gap<T: Send + 'static>(
         || ApiError(writer::Unavailable.into()),
         deadline,
         shutdown,
-        move |stopped| {
-            let mut connection =
-                Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
-            let interrupt = stopped.clone();
-            connection.progress_handler(1000, Some(move || interrupt()));
-            let snapshot = connection.transaction()?;
-            #[cfg(test)]
-            {
-                let hold = {
-                    let mut fixture = PREPARATION_FIXTURE.lock().unwrap();
-                    if fixture.as_ref().is_some_and(|(path, _)| path == &database) {
-                        fixture.take().map(|(_, hold)| hold)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(hold) = hold {
-                    crate::db::dataset(&snapshot)?;
-                    hold();
-                }
-            }
-            work(&snapshot, &*stopped)
-        },
+        move |stopped| gap_snapshot(&database, stopped, work),
     )
     .await
 }
 
+fn gap_snapshot<T>(
+    database: &std::path::Path,
+    stopped: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    work: impl FnOnce(&Connection, &dyn Fn() -> bool) -> Result<T>,
+) -> Result<T> {
+    let mut connection =
+        Database::read_with_busy_timeout(database, std::time::Duration::ZERO)?;
+    let interrupt = stopped.clone();
+    connection.progress_handler(1000, Some(move || interrupt()));
+    let snapshot = connection.transaction()?;
+    #[cfg(test)]
+    {
+        let hold = {
+            let mut fixture = PREPARATION_FIXTURE.lock().unwrap();
+            if fixture.as_ref().is_some_and(|(path, _)| path == database) {
+                fixture.take().map(|(_, hold)| hold)
+            } else {
+                None
+            }
+        };
+        if let Some(hold) = hold {
+            crate::db::dataset(&snapshot)?;
+            hold();
+        }
+    }
+    work(&snapshot, &*stopped)
+}
+
+const PREPARATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn preparation_deadline() -> std::time::Instant {
-    std::time::Instant::now() + std::time::Duration::from_secs(10)
+    std::time::Instant::now() + PREPARATION_BUDGET
 }
 
 #[derive(Deserialize)]
@@ -567,19 +575,64 @@ pub struct Preview {
     replacements: opening_replacement::Choices,
 }
 
-pub async fn preview(
+// These are the physical workers, not extra admission in front of a
+// command pool. Each permit follows its read through the final snapshot.
+type Slot = std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>>;
+static PREVIEW: Slot = Slot::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+static CORRECTION: Slot = Slot::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+
+pub(crate) struct ReadAdmission {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    received: std::time::Instant,
+}
+
+impl ReadAdmission {
+    pub(crate) fn preview() -> Result<Self> {
+        Self::reserve(&PREVIEW)
+    }
+
+    pub(crate) fn correction() -> Result<Self> {
+        Self::reserve(&CORRECTION)
+    }
+
+    fn reserve(slot: &Slot) -> Result<Self> {
+        let received = std::time::Instant::now();
+        let permit = std::sync::Arc::clone(slot).try_acquire_owned().map_err(|_| crate::optional_read::Unavailable)?;
+        Ok(Self { permit, received })
+    }
+
+    async fn read<T: Send + 'static>(
+        self,
+        database: std::path::PathBuf,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        work: impl FnOnce(&Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+    ) -> Result<(Self, T), ApiError> {
+        let Self { permit, received } = self;
+        let (permit, value) = crate::command_delivery::prepare_reserved_before(
+            permit,
+            || ApiError(crate::optional_read::Unavailable.into()),
+            received + PREPARATION_BUDGET,
+            Some(shutdown),
+            move |stopped, _| gap_snapshot(&database, stopped, work),
+        ).await?;
+        Ok((Self { permit, received }, value))
+    }
+
+    pub(crate) fn receive_by(&self) -> std::time::Instant {
+        self.received + std::time::Duration::from_secs(2)
+    }
+}
+
+pub(crate) async fn preview(
     database: std::path::PathBuf,
-    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    admission: ReadAdmission,
     input: Preview,
     withheld: coverage::WithheldPositions,
 ) -> ApiResult {
-    let deadline = preparation_deadline();
-    let (release, view) = prepare_gap(
+    let (admission, (release, view)) = admission.read(
         database.clone(),
-        &content_preparation,
-        deadline,
-        Some(shutdown.subscribe()),
+        shutdown.subscribe(),
         move |tx, stopped| {
             let mut disclosure = Disclosure::new(withheld(tx)?);
             let mut edit = if input.replacements.is_empty() {
@@ -629,7 +682,7 @@ pub async fn preview(
         },
     )
     .await?;
-    check_fresh(database, &content_preparation, deadline, release, withheld, shutdown.subscribe()).await?;
+    check_fresh(database, admission, release, withheld, shutdown.subscribe()).await?;
     Ok(Json(view))
 }
 
@@ -913,13 +966,12 @@ struct Release {
 
 async fn check_fresh(
     database: std::path::PathBuf,
-    slots: &std::sync::Arc<tokio::sync::Semaphore>,
-    deadline: std::time::Instant,
+    admission: ReadAdmission,
     release: Release,
     withheld: coverage::WithheldPositions,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ApiError> {
-    prepare_gap(database, slots, deadline, Some(shutdown), move |snapshot, _| {
+    admission.read(database, shutdown, move |snapshot, _| {
         crate::db::check_dataset(snapshot, &release.dataset)?;
         release.disclosure.recheck(&withheld(snapshot)?)?;
         ensure!(
@@ -934,7 +986,8 @@ async fn check_fresh(
         }
         Ok(())
     })
-    .await
+    .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -944,20 +997,17 @@ pub struct Correct {
     movement: Option<String>,
 }
 
-pub async fn correct(
+pub(crate) async fn correct(
     database: std::path::PathBuf,
-    content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    admission: ReadAdmission,
     input: Correct,
     withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     use anyhow::Context;
-    let deadline = preparation_deadline();
-    let (release, result) = prepare_gap(
+    let (admission, (release, result)) = admission.read(
         database.clone(),
-        &content_preparation,
-        deadline,
-        Some(shutdown.subscribe()),
+        shutdown.subscribe(),
         move |tx, stopped| -> Result<_> {
             let mut disclosure = Disclosure::new(withheld(tx)?);
             let (edit, _) = build_with_disclosure(
@@ -1009,8 +1059,7 @@ pub async fn correct(
     .await?;
     check_fresh(
         database,
-        &content_preparation,
-        deadline,
+        admission,
         release,
         withheld,
         shutdown.subscribe(),
@@ -1032,6 +1081,8 @@ static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1)
 
 pub(crate) async fn drain() {
     let _physical_batch = BATCH_SLOT.acquire().await;
+    let _preview = PREVIEW.acquire().await;
+    let _correction = CORRECTION.acquire().await;
 }
 
 pub async fn save(

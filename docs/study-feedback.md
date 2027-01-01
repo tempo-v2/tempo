@@ -172,13 +172,17 @@ miss_ply, lesson`. The lesson carries `pattern, recognition, moves, frames,
 contrast`. Each frame includes relative ply, FEN and material change from the
 learner's perspective. A legal mate frame can include the defending king's
 net. Undisclosed, superseded, wrong-surface or unsupported decisions return
-JSON null. Invalid addresses are rejected, a dataset mismatch returns 409,
+JSON null. A retained Practice lesson that overlaps an active blind Study position returns 409 opening_answer_withheld. Invalid addresses are rejected, a dataset mismatch returns 409,
 and a busy, expired or unreadable projection returns 503. A missing endpoint,
 malformed evidence or a stale delivery leaves normal feedback usable.
 The controller has one visible request in flight, uses the shared one-second
-read timeout and one transient retry after 300 ms, cancels obsolete reads and
-never polls. Resume after hiding may redeliver a cancelled read. No global
-cache, preference, invalidation topic or command journal is involved.
+read timeout and one transient retry after 300 ms, and cancels obsolete reads.
+Study uses a single delivery for local playback. A visible Practice lesson
+rechecks its own address five seconds after each completed read and on Study
+or visibility changes. Clear obsolete clues immediately on invalidation,
+denial or hiding. Stop timers and listeners on exit. An authorized board
+can remain playable while the lesson is withheld. No global cache,
+preference or command journal is involved.
 
 ### Proof and presentation rules
 
@@ -238,7 +242,13 @@ uses the existing two physical optional workers with zero queued work, a
 250 ms total deadline and at most two million SQLite VM steps. The snapshot
 reads only dataset identity, active Study identity where required, addressed
 attempt or play and action, and the addressed correction. At most six
-addressed selects, no writes. The attempt receipt and encoded correction
+addressed selects for the correction and no writes. For a retained
+tactics-play, capture the issued blind positions in that same snapshot.
+Before encoding, check every move the lesson discloses against those
+positions. Include the demonstrated line, trial and defense, both exchange
+sequences and any king replies identified on a displayed board. Withhold
+only an overlapping lesson. Check cancellation during traversal within
+the original deadline. The attempt receipt and encoded correction
 moves are each capped at 16 KiB, the play outcome at 1 KiB, the action at
 64 bytes and the FEN at 256 bytes. Release the transaction before proof.
 Use at most 50,000 shared budget visits, including up to 10,000 exchange
@@ -263,6 +273,16 @@ menu pause retries; navigation, dataset or Focus change retire the old scope.
 The accepted result remains visible with a nonblocking reconnect/preparation
 status. Explicit retry remains for non-transient errors or a changed scope.
 A lost Next never repeats an accepted Answer or opening Leave.
+
+The browser holds the delivery slot through actual fetch and JSON completion,
+including after a timeout, an abort or a remount. Current, Context, Next,
+counts, correction counts and Add more have separate slots. A cancelled
+display cannot authorize an old result. Read admission and transport share
+one timeout. A busy automatic command slot never queues a later send. The
+controller rechecks scope and visibility on its next scheduled attempt.
+Background Answer, puzzle and opening journal recovery share one additional
+slot. A busy or uncertain delivery leaves the envelopes available to Retry
+saved command. Foreground play has independent delivery.
 
 Add more retains its immutable dataset/day/request journal. An uncertain
 submission replays the original POST; after acknowledgement it polls only the
@@ -349,7 +369,11 @@ reads the private text. The note is shared with Games at the archived
 game and original ply. **Last tactic note** keeps the most recent eligible
 position available after automatic advance. **Open in Games** inside the
 note editor opens the recorded position. The note is optional presentation
-context and is absent from blind Study and progression commands.
+context. Both Study reads check current blind positions, including either
+ungraded comparison board. Hide an editor on a peer hint or visibility
+loss while verifying its address, close it on overlap and keep unrelated
+drafts. Grading never reopens a closed editor. Games retains direct access
+to the archived note. Progression commands never read notes.
 
 Both surfaces save the same note using its addressed revision and an exact
 32-character request identity. A note is up to 4,096 UTF-8 bytes. Exact replay
@@ -398,12 +422,15 @@ response header with the reader, failure stage, elapsed time, sampled SQL
 steps, SQLite error code when available, and observed slot occupancy. The
 browser bases retry decisions on the existing HTTP status and response code.
 
-The opening heading displays the addressed repertoire name carried by Current
-or Next before input. The board uses the issued practice color. A view without an
-inline name may read the optional label for that visible run. It defaults to
-**Opening line** and keeps input available while that read is pending or fails.
-For an accepted command, the browser keeps the name already displayed for the
-same run. Fresh Current reads reflect a renamed repertoire.
+The board uses the issued practice color and accepts input while its
+heading shows **Opening line**. Only the visible, uncovered board requests
+the optional repertoire name for its dataset and run from
+`GET /api/study/opening-label`. That read reflects the saved Catalog name.
+The board refreshes it on return to visibility and ignores obsolete replies.
+A failed lookup leaves the generic heading. Current, Next and command
+delivery have no role in resolving names. The board ignores inline names in
+retained views and receipts.
+
 The Study page also reads Queue counts. Count polling is
 visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
 are aborted on unmount. **Add more** is a separate Queue command with its own
@@ -481,6 +508,13 @@ is open. The server returns notes and markings only for the
 matching issued revision after its scheduled answer is shown. A failed read
 leaves Study available and creates no accepted effect.
 
+Visible marked detail, personal tactic edits and opening removal previews
+share the workspace disclosure observer. Conceal the route, notes, previews
+and dependent controls on invalidation or hiding. After a Study change or
+return to visibility, reauthorize each addressed detail before redisplaying
+it. Keep unsaved changes scoped to their original target. Recover pending
+writes through their existing journals independently of display permission.
+
 Opening the editor or reviewing a marked card that would disclose the active
 scheduled answer or the visible blind opening prefix, including the same
 position in another repertoire, requires confirmation and closes that
@@ -525,6 +559,15 @@ Receipt replay creates no additional effects. After Bury acceptance, retry
 uses Next if delivery of the new exercise is interrupted. Visibility and
 unmount cancel disposable reads. Pending commands remain recoverable by
 their own identity when a view closes.
+
+Visible feedback reads only the addressed Study card notes. Refresh on a
+Study change, return to the tab and every five seconds while visible. No
+opening comparison or authoring request is needed. Marked details, puzzle
+editing and removal previews share the visible workspace disclosure check
+with card analysis. Conceal the old detail on invalidation and wait for its
+delivery to finish before starting the next addressed read. Reauthorize
+before restoring a draft. Neither a delayed read nor a refusal changes the
+pending command or resubmits it.
 
 ## Captured and game tactic backlogs
 
@@ -705,7 +748,19 @@ and the request receipt in one transaction. A stale revision, illegal move,
 protected position or missing published answer rejects the batch. The command
 writes only notes and the receipt. Import admission allows one 1 MiB delivery
 with a ten-second deadline, using the existing foreground writer. Optional reads
-use the shared 250 ms and two-million-step read budget.
+use the shared 250 ms and two-million-step read budget. The HTTP adapter
+reserves the Study card notes reader before accepting up to 1 MiB of preview
+input. Body, snapshot, position checks and encoding share its deadline. This
+preview never takes import capacity. A second preview or an expired one
+receives 503. Invalid input cannot spend an import receipt.
+
+While a file preview is open, only the current file's addressed read supplies
+conflicts and saved annotations. Clear them on peer changes, hide or dismissal.
+Keep the uploaded input across visibility changes. Recheck on return and
+every five visible seconds. An explicit replacement download verifies the
+saved revisions and notes again before merging. A refresh cannot download,
+submit or retry. Pending imports retain their original request and remain
+recoverable independently of the preview.
 
 ## Contrast training
 
@@ -787,8 +842,12 @@ Manual practice supports confirmed surrender. Analysis remains unavailable there
 correction. The analysis board never submits Study moves.
 
 GET /api/study/card-analysis takes dataset (at most 128 bytes), kind, positive
-id and opening revision. One visible request per workspace, no polling. Abort on
-hide or exit and reauthorize on return. The optional reader has two workers,
+id and opening revision. One visible request per workspace. Retire the
+display on a Study change or hide. The shared disclosure observer checks
+every five seconds while visible. Reauthorize on return, invalidation or
+changed disclosure basis, including after a previous refusal. Recheck
+the addressed decision before restoring the board or external handoffs.
+Abort disposable work on exit. The optional reader has two workers,
 zero waiting places, a 250 ms deadline, 2 million SQLite steps and a 2 MiB
 response ceiling. Read one issued exercise and its disclosure evidence, active
 blind positions and up to two current editor addresses in one read transaction.
@@ -803,3 +862,44 @@ An overlapping protected route returns only withheld status and dataset.
 Surrender applies to the active prompt only after explicit confirmation.
 Reading fails independently of accepted grading. Retry the read without
 resending the answer. Optional analysis tools run only in the visible workspace.
+
+Library retains the issued address when Study analysis supplies an authoring
+draft. This includes an existing repertoire destination and a parked draft.
+Authorize the original decision before displaying its moves or dependent
+controls. A saved Study draft from an older release can lack that address.
+So can a saved Browser draft from before that release distinguished targeted
+Study edits from independent authoring. Keep those drafts parked until the
+same dataset reports that it has no protected position. New independent
+Browser drafts carry an explicit empty address. Pending save recovery does
+not depend on a display decision.
+
+A visible report retires its display on invalidation. A client timeout can
+finish the UI wait while a fetch or JSON read is still settling. Hold that
+subscription's delivery slot until settlement, then combine pending hints
+into one visible refresh. Closing the subscription prevents a new delivery.
+
+The shared observer and addressed card reads retain their delivery slots
+across navigation. Returning to the same address waits for the previous
+fetch and decoding within the new read's one-second budget. A different
+revision is independent. Only the outstanding delivery is retained, never
+a previous answer or authorization.
+
+### Confirmed commands with unavailable detail
+
+After verifying an exact Study replay, or committing a pack or game puzzle
+Start, a withheld or unavailable projection returns HTTP 200. The response
+contains only the dataset, `accepted: true`, the reason in `code` and the
+address below. The reason is `opening_answer_withheld` or `view_unavailable`.
+Independent detail requests can still receive a refusal.
+
+| Command | Address |
+|---|---|
+| Answer | attempt |
+| Study puzzle move | play and step |
+| Answer or puzzle correction | activity and step |
+| Pack or game puzzle Start | request and play |
+
+Only a match confirms the pending command. Keep an unresolved intent on
+transport failure or a malformed receipt. Load Study through Current and
+Practice through the confirmed play. A failed read cannot justify a new
+grade or another Start.

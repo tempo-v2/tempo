@@ -135,13 +135,16 @@ test("a pending explanation cannot gate correction and the same evidence follows
   const {PuzzleBoard,lessonReads}=await loadExport("src/puzzle_play.jsx");
   const response=Promise.withResolvers(), calls=[], commands=[];
   const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
+  let withheld=false;
   let view={dataset,play:17,puzzle:"not-a-policy",mode:"practice",color:"white",fen,step:0,
     legal:[],last_move:null,result:{rating:"Again",game_study:"review_queued"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path.startsWith("/api/tactics/explanations/")) {
       calls.push(path);
-      return response.promise;
+      return calls.length===1 ? response.promise : Response.json(proof);
     }
+    if (path === "/api/tactics/plays/17") return withheld ?
+      Response.json({code:"opening_answer_withheld"},{status:409}) : Response.json(view);
     if (!options.body) return Response.json(null);
     const body=JSON.parse(options.body);
     commands.push([path,body]);
@@ -168,9 +171,81 @@ test("a pending explanation cannot gate correction and the same evidence follows
   assert.match(panel().textContent,/only to c8 and e8/);
   await act(async()=>document.querySelector('[aria-label="Next move"]').click());
   assert.match(panel().textContent,/Ke8.*Qg8#/);
+  // A later blind Study decision invalidates the whole retained board.
+  withheld=true;
+  await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+  await until(()=>document.body.textContent.includes("Finish the active Study"));
+  assert.equal(panel(),null);
+  assert.equal(board(),null);
+  assert.doesNotMatch(document.body.textContent,/Qg8#/);
+  withheld=false;
+  await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+  await until(panel);
+  assert.match(panel().textContent,/Ke8.*Qg8#/);
   assert.deepEqual(lessonReads,calls);
-  assert.deepEqual(calls,["/api/tactics/explanations/tactics-play/17?dataset=retained&miss_ply=0"]);
+  assert.deepEqual(calls,Array(3).fill("/api/tactics/explanations/tactics-play/17?dataset=retained&miss_ply=0"));
   assert.deepEqual(commands,[0,2].map(step=>["/api/tactics/plays/correction",{dataset,activity:17,step,played:moves[step]}]));
+});
+
+test("retained Practice rechecks a generated defense independently of its authorized board",async t=>{
+  const {root,window,board,panel}=mount(t);
+  const {PuzzleBoard,lessonReads}=await loadExport("src/puzzle_play.jsx");
+  const channel=new BroadcastChannel("tempo-opening-disclosure");
+  t.after(()=>channel.close());
+  const view={dataset,play:17,puzzle:"test",mode:"practice",color:"white",fen,step:0,
+    legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
+  const path="/api/tactics/explanations/tactics-play/17?dataset=retained&miss_ply=0";
+  let withheld=false,plays=0,active=0,peak=0,pending;
+  t.mock.method(globalThis,"fetch",async(url,options)=>{
+    if(url==="/api/tactics/plays/17"){plays++;return Response.json(view);}
+    if(url!==path) return Response.json(null);
+    peak=Math.max(peak,++active);
+    try {
+      if(pending){
+        pending.signal=options.signal;
+        return await Promise.race([pending.promise,new Promise((_,reject)=>
+          options.signal.addEventListener("abort",()=>reject(options.signal.reason),{once:true}))]);
+      }
+      return withheld ? Response.json({code:"opening_answer_withheld"},{status:409})
+        : Response.json(evidence("tactics-play"));
+    } finally {active--;}
+  });
+  await act(async()=>root.render(createElement(PuzzleBoard,{scope:"tactics",view,sounds,onView(){}})));
+  await until(panel);
+  assert.match(panel().textContent,/Qa5\+ Ke8/);
+  withheld=true;
+  await act(async()=>channel.postMessage(null));
+  await until(()=>plays && board());
+  assert.doesNotMatch(document.body.textContent,/Qa5/);
+  assert.ok(!panel());
+  assert.equal(board().dataset.fen,fen);
+  assert.ok(lessonReads.length>=2);
+
+  // No broadcast on settlement. The visible fallback must recover the lesson.
+  withheld=false;
+  await act(()=>new Promise(resolve=>setTimeout(resolve,5100)));
+  await until(panel);
+  assert.match(panel().textContent,/Qa5\+ Ke8/);
+  const late=pending=Promise.withResolvers();
+  const visibility=()=>act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+  await visibility();
+  await until(()=>late.signal && board());
+  assert.ok(!panel());
+  document.hidden=true;
+  await visibility();
+  assert.ok(late.signal.aborted);
+  pending=null;
+  await act(async()=>late.resolve(Response.json(evidence("tactics-play"))));
+  assert.ok(!panel());
+  document.hidden=false;
+  await visibility();
+  await until(panel);
+  assert.equal(peak,1);
+  assert.deepEqual([...new Set(lessonReads)],[path]);
+  await act(async()=>root.render(null));
+  const count=lessonReads.length;
+  await visibility();
+  assert.equal(lessonReads.length,count);
 });
 
 test("blind, solved, covered, stale and failed puzzle reads never project clues",async t=>{
@@ -193,6 +268,7 @@ test("blind, solved, covered, stale and failed puzzle reads never project clues"
   await render({});
   await render({play:18});
   assert.equal(reads[0][1].aborted,true);
+  assert.equal(reads.length,1,"a replacement waits for the abandoned lesson transport");
   await act(async()=>late.resolve(Response.json(evidence("study-play"))));
   assert.equal(panel(),null);
   assert.match(document.body.textContent,/Correct the move/);

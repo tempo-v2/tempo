@@ -279,8 +279,6 @@ pub struct OpeningFeedback {
 
 #[derive(Serialize)]
 pub struct OpeningLineView {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) repertoire_label: Option<String>,
     pub run: i64,
     pub revision: i64,
     pub phase: Phase,
@@ -390,8 +388,15 @@ pub struct IssuedAnswer {
     pub action: AnswerAction,
 }
 
+pub struct AnswerReplay {
+    pub attempt: i64,
+    pub receipt: AnswerReceipt,
+    pub fen: String,
+    pub submission: Option<String>,
+}
+
 pub enum AnswerState {
-    Replayed(AcceptedView),
+    Replayed(AnswerReplay),
     Pending(IssuedAnswer),
 }
 

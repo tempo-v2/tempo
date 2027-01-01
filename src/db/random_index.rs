@@ -5,7 +5,7 @@
 //! can serve draws, and normal writes maintain either side of its cursor.
 use crate::tactic_family;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 const PAGE: usize = 128;
 
@@ -44,11 +44,10 @@ pub(crate) fn check(db: &Connection) -> Result<()> {
         let name = statement.split_whitespace().nth(2).unwrap();
         let sql: String = schema.query_row([name], |row| row.get(0))?;
         ensure!(
-            sql == statement.trim_end_matches(';'),
+            super::layout_tokens(&sql) == super::layout_tokens(statement.trim_end_matches(';')),
             "Unexpected random practice layout for {name}"
         );
     }
-    ready(db)?;
     Ok(())
 }
 
@@ -68,7 +67,7 @@ pub(crate) fn ready(db: &Connection) -> Result<bool> {
         "SELECT ready FROM game_puzzle_random_seed WHERE singleton=1",
         [],
         |r| r.get(0),
-    )?)
+    ).optional()?.unwrap_or(false))
 }
 
 /// Run after DELETE RETURNING has yielded the withdrawn address. This keeps

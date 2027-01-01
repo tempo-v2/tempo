@@ -9,7 +9,13 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-test("Study shows provisional counts without granting them queue or command authority", async t => {
+test("Study shows provisional counts without granting them queue or command authority", t => exerciseStudy(t));
+
+for (const path of ["study", "context", "summaries", "study/next", "study/add-new"]) {
+  test("mounted Study admits only one physical delivery for " + path, t => exerciseStudy(t, path));
+}
+
+async function exerciseStudy(t, heldPath) {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: {
@@ -72,7 +78,11 @@ test("Study shows provisional counts without granting them queue or command auth
       dataset, attempt: 19, kind: "tactic", activity_mode: "single_answer", color: "white",
       fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan), result: null,
     };
-    let current = prompt;
+    let current = ["context", "study/next"].includes(heldPath) ? null : prompt;
+    const held = Promise.withResolvers();
+    const delivery = "/api/" + heldPath;
+    const addition = { dataset, day, request: "1".repeat(32), kind: "opening", quantity: 5 };
+    if (heldPath === "study/add-new") journal.set("tempo.study.add-new:" + dataset, JSON.stringify(addition));
     let totals = null;
     let countsUnavailable = false;
     let currentUnavailable = false;
@@ -88,6 +98,14 @@ test("Study shows provisional counts without granting them queue or command auth
       const endpoint = new URL(path, "http://tempo.test").pathname;
       if (options?.method === "POST") commands.push({ path: endpoint, body: JSON.parse(options.body) });
       else reads.push(endpoint);
+      if (heldPath && endpoint === delivery) {
+        // Ignore AbortSignal, including after headers on the Context route.
+        if (heldPath === "context") return { ok: true, json: async () => {
+          await held.promise;
+          return { dataset };
+        }};
+        await held.promise;
+      }
       switch (endpoint) {
         case "/api/study": return currentUnavailable
           ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(current);
@@ -127,6 +145,59 @@ test("Study shows provisional counts without granting them queue or command auth
     const summary = () => main.querySelector(".study-queue-summary").textContent;
     const button = name => [...main.querySelectorAll("button")].find(element => element.textContent === name);
 
+    if (heldPath) {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const tick = delay => act(async () => { t.mock.timers.tick(delay); });
+      const visibility = hidden => act(async () => {
+        document.hidden = hidden;
+        document.dispatchEvent(new window.Event("visibilitychange"));
+      });
+      const count = endpoint => reads.filter(name => name === endpoint).length;
+      await mount();
+      try {
+        if (heldPath === "study/next" || heldPath === "study/add-new") {
+          const next = heldPath === "study/next";
+          const sent = () => commands.filter(command => command.path === delivery).map(command => command.body);
+          const expected = next ? { after: null, dataset } : addition;
+          assert.deepEqual(sent(), [expected]);
+          await tick(next ? 3001 : 5001);
+          await tick(next ? 101 : 301);
+          assert.deepEqual(sent(), [expected], "timed-out delivery is physically unresolved");
+          if (!next) assert.deepEqual(JSON.parse(journal.get("tempo.study.add-new:" + dataset)), addition);
+          await act(async () => held.resolve());
+          await tick(next ? 251 : 751);
+          assert.deepEqual(sent(), [expected, expected], "retry original identity only once the transport settles");
+        } else {
+          if (heldPath === "summaries") {
+            reads.length = 0;
+            pendingCounts = Promise.withResolvers();
+            pendingCorrections = Promise.withResolvers();
+            await refresh();
+          }
+          for (const hide of [true, false, true, false]) await visibility(hide);
+          if (heldPath === "summaries") {
+            assert.deepEqual([count("/api/study/counts"), count("/api/study/opening-corrections")], [1, 1]);
+            assert.equal(button("Reveal answer").disabled, false);
+            await act(async () => {
+              pendingCounts.resolve();
+              pendingCorrections.resolve();
+              pendingCounts = pendingCorrections = null;
+            });
+            assert.deepEqual([count("/api/study/counts"), count("/api/study/opening-corrections")], [2, 2]);
+          } else {
+            assert.equal(count(delivery), 1, "cancelled delivery still owns the slot");
+            assert.deepEqual(commands, []);
+            await act(async () => held.resolve());
+            assert.equal(count(delivery), 2);
+            if (heldPath === "study") assert.equal(button("Reveal answer").disabled, false);
+            else assert.deepEqual(commands.map(command => command.path), ["/api/study/next"]);
+          }
+        }
+      } finally {
+        held.resolve();
+      }
+      return;
+    }
     await mount();
     assert.doesNotMatch(summary(), /Updating counts…/);
     assert.doesNotMatch(summary(), /\d+ new|\d+ reviews/);
@@ -444,4 +515,4 @@ test("Study shows provisional counts without granting them queue or command auth
       else globalThis[key] = value;
     }
   }
-});
+}

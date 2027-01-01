@@ -286,6 +286,7 @@ pub enum EngineMode {
     MoveAnalysisRoots,
     CompareReplies {
         moves: [String; 2],
+        remaining_ms: u16,
     },
     QuickRoots {
         remaining_ms: u16,
@@ -318,6 +319,7 @@ impl EngineMode {
 pub const LINE_REVIEW_DEPTH: u8 = 8;
 pub const MOVE_ANALYSIS_DEPTH: u8 = 20;
 pub const MOVE_ANALYSIS_SECONDS: u64 = 90;
+pub const REPLY_COMPARISON_MAX_MILLIS: u16 = 5000;
 pub const REPLY_COMPARISON_DEPTH: u8 = 8;
 pub const REPLY_COMPARISON_PLIES: usize = 5;
 pub const THREAT_DEPTH: u8 = 10;

@@ -15,6 +15,7 @@ import {
 import { StudyAddNew } from "./study_add_new.jsx";
 import { StudyTotals, useStudyCounts } from "./study_counts.jsx";
 import { readRequiredView, StudyReadUnavailable, watchStudyAvailability } from "./study_reads.js";
+import { useStudyVisibility } from "./study_visibility.js";
 import { decodeStudyReply, deliverAnswer } from "./study_reply.js";
 import { openingCorrectionLabel, useOpeningCorrectionCount } from "./study_opening_corrections.js";
 import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
@@ -23,11 +24,11 @@ import { useLearningFeedback, useCorrectionMove } from "./learning_feedback.jsx"
 import { moveShapes } from "./exercise_feedback.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
+import { deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { commandAttempt, readView, retryView, selectionAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, recoveryAttempt, retryView, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   nextOpeningAction, nextSavedAnswer, openingKey,
@@ -47,7 +48,6 @@ function retryableDelivery(error) {
     (!error.code && [502, 503, 504].includes(error.status));
 }
 const recoveryPage = 8;
-const tacticPayoffNoticeMs = 5000;
 const studyActionGroups = ["exercise", "card", "session"];
 
 function positionIdentity(fen) {
@@ -69,6 +69,17 @@ function studyDecision(card) {
   if (card.opening) return [card.dataset, "opening", card.opening.run, card.opening.revision].join("/");
   if (card.puzzle) return [card.dataset, "puzzle", card.puzzle.play, card.puzzle.step, card.puzzle.result?.rating].join("/");
   return [card.dataset, "answer", card.attempt, card.result?.rating].join("/");
+}
+
+// Current can retire an expired guide at the same command revision.
+// Leave still targets the original revision. Presentation follows the
+// newly issued phase, independently of the outstanding journal identity.
+function sameStudyView(prior, next) {
+  return studyDecision(prior) === studyDecision(next) && prior.attempt === next?.attempt &&
+    prior.opening?.phase === next?.opening?.phase && prior.opening?.role === next?.opening?.role &&
+    prior.contrast?.phase === next?.contrast?.phase &&
+    prior.result?.correction?.step === next?.result?.correction?.step &&
+    prior.puzzle?.correction?.step === next?.puzzle?.correction?.step;
 }
 
 function sameHandoff(left, right) {
@@ -129,7 +140,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const [lastTactic, setLastTactic] = useState(null);
   const [lastTacticNote, setLastTacticNote] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
-  const hideOpenNote = card?.contrast && hidesTacticNote(card, noteAddress);
+  const hideOpenNote = hidesTacticNote(card, noteAddress);
   useLayoutEffect(() => {
     if (hideOpenNote) setNoteAddress(null);
   }, [hideOpenNote]);
@@ -146,7 +157,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const staleBasis = useRef(null);
   const [staleDataset, setStaleDataset] = useState(null);
   const analysis = useCardAnalysis(card,recoveryDataset,staleDataset);
-  const studyCovered = overlayOpen || Boolean(analysis.opened || noteAddress && !hideOpenNote);
+  const studyObscured = overlayOpen || Boolean(analysis.opened);
+  const studyCovered = studyObscured || Boolean(noteAddress && !hideOpenNote);
   const recoveryCursors = useRef({});
   const [recoveryError, setRecoveryError] = useState(null);
   const recoveryPass = useRef(false);
@@ -587,6 +599,17 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     await adoptView(view, resolvedDecision);
     if (view === null && mounted.current) await refreshDataset();
   }
+  // An accepted replay may have no displayable view. Retire the old board
+  // before Current can fail, and leave only that read available for retry.
+  function resumeAccepted(active) {
+    if (!mounted.current || shownCard.current !== active || !hasCurrentDataset(active.dataset)) return;
+    setSubmitted(null);
+    showCard(null);
+    return refreshOpening(studyDecision(active));
+  }
+  function onAcceptedWithoutView() {
+    if (shownCard.current === card && hasCurrentDataset(card.dataset)) void run(() => resumeAccepted(card));
+  }
   async function requestNext(payload, failedNext) {
     const previous = failedNext?.nextRecovery;
     const retries = previous ? previous.retries + 1 : 0;
@@ -742,6 +765,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
         throw error;
       }
       if (!mounted.current) return;
+      if (!openingIntent && view?.accepted === true) return resumeAccepted(active);
       refreshStudySummaries();
       if (active.activity_mode === "opening_line" && view === null) {
         setQueuedNext({ leave: openingIntent });
@@ -929,21 +953,21 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       await recover("answer", after => nextSavedAnswer(dataset, after), {
         keyFor: answerKey,
         applies: entry => answerDecision(shownCard.current, entry),
-        deliver: (entry, refresh) => deliverAnswer(entry, undefined, refresh),
+        deliver: (entry, refresh) => deliverAnswer(entry, undefined, refresh, recoveryAttempt),
         pending: hasPendingAnswer,
         prepare: signal => importPredecessorAnswer(dataset, undefined, signal),
       });
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
-        deliver: (entry, refresh) => deliverPuzzleCommand("study", entry.command, undefined, refresh),
+        deliver: (entry, refresh) => deliverPuzzleCommand("study", entry.command, undefined, refresh, recoveryAttempt),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
         prepare: signal => importPuzzleCommand("study", dataset, undefined, signal),
       });
       await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
         applies: entry => openingDecision(shownCard.current, entry.intent),
-        deliver: (entry, refresh) => deliverOpeningAction(entry, true, refresh),
+        deliver: (entry, refresh) => deliverOpeningAction(entry, true, refresh, recoveryAttempt),
         pending: entry => hasPendingOpeningAction(entry.intent),
       });
       // Reconciliation visits each parked entry once per sweep. If a scan
@@ -1043,15 +1067,20 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   useEffect(() => {
     if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
   }, [staleDataset, pending, error, nextUnavailable]);
+  const visibility = useStudyVisibility(card, pending || studyObscured || staleDataset || queuedNext, (prior, next) => {
+    if (shownCard.current !== prior || waiting.current || !hasCurrentDataset(prior.dataset)) return false;
+    if (!sameStudyView(prior, next)) showCard(next);
+    return true;
+  }, Boolean(noteAddress));
   const singleCorrection = card?.result?.correction;
   const correctingSingle = Boolean(singleCorrection?.guide);
   const correctiveMove = useCorrectionMove({ dataset: card?.dataset, activity: card?.attempt, correction: singleCorrection,
-    endpoint: "study/answer-correction", onView: correction => showCard({...card, result: {...card.result, correction}}) });
+    onWithheld: onAcceptedWithoutView, endpoint: "study/answer-correction", onView: correction => showCard({...card, result: {...card.result, correction}}) });
   const singleOutcome = correctingSingle ? "wrong" : singleCorrection ? "corrected" : card?.result?.rating === "Good" ? "correct" : null;
   const singleCue = useLearningFeedback(singleOutcome ? `${attemptKey}/${singleCorrection?.step ?? ""}` : null,
-    singleOutcome, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset) || correctiveMove.pending);
+    singleOutcome, visibility.withheld || pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset) || correctiveMove.pending);
   const correctSingle = card?.result?.rating === "Good";
-  useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset),
+  useSuccessContinuation(correctSingle ? attemptKey : null, visibility.withheld || pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset),
     () => next(card.attempt));
 
   useEffect(() => {
@@ -1089,13 +1118,14 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       }
       const result = await deliverAnswer(saved, card.fen, invalidateDataset);
       if (!mounted.current) return;
+      if (result?.accepted === true) return resumeAccepted(card);
       if (!result) {
         setSubmitted(null);
         await refreshOpening(studyDecision(card));
         return;
       }
       showCard({ ...card, result });
-      if (result.display_move && result.display_move !== played) {
+      if (!visibility.retired() && result.display_move && result.display_move !== played) {
         const board = new Chess(card.fen);
         const move = play(board, result.display_move);
         sounds.play(moveCue(move, board));
@@ -1132,12 +1162,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     } else if (view === undefined || view === settledOpeningLeave) {
       await refreshOpening(studyDecision(active));
     } else {
-      // The receipt is exact and addresses the same run. Keep its displayed name
-      // from the mounted view even when the optional label read is unavailable.
-      const { repertoire_label } = active.opening;
-      await adoptView(repertoire_label
-        ? { ...view, opening: { ...view.opening, repertoire_label } }
-        : view);
+      await adoptView(view);
     }
   }
 
@@ -1221,17 +1246,17 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     card?.activity_mode === "single_answer" && card.result?.rating === "Again" && singleCorrection ? {
       kind: "study-answer", dataset: card.dataset, activity: card.attempt,
       missPly: 0, fen: card.fen, moves: [card.result.display_move],
-    } : null, !studyCovered && !staleDataset && !actionMenuOpen && !queuedNext && !error,
+    } : null, !visibility.withheld && !studyCovered && !staleDataset && !actionMenuOpen && !queuedNext && !error,
     singleCorrection?.step, singleCorrection?.fen);
   const tacticFeedback = useGameTacticFeedback(card, !studyCovered && !staleDataset);
   const moveGlyphs = useMoveGlyphs("study", card?.dataset, card?.attempt, 0,
-    card?.activity_mode === "single_answer" && Boolean(card.result) && !studyCovered && !staleDataset);
+    card?.activity_mode === "single_answer" && Boolean(card.result) && !visibility.withheld && !studyCovered && !staleDataset);
   const leaving = queuedNext?.leave;
   // The accepted Leave ends the run even when the menu holds Next and the
   // previous board still fills the Study viewport.
   const openingDeparted = opening && leaving?.dataset === card.dataset && leaving.run === opening.run;
   const openingBlocked = pending || openingDeparted || Boolean(staleDataset || error);
-  const cardFeedback = useCardFeedback(card, !overlayOpen && (!opening || actionMenuOpen && !studyCovered && !openingBlocked));
+  const cardFeedback = useCardFeedback(card, !visibility.withheld && !overlayOpen && (!opening || actionMenuOpen && !studyCovered && !openingBlocked));
   const annotations = cardFeedback && <CardAnnotations
     key={cardFeedback.target.version} annotation={cardFeedback} />;
   const cardActions = unavailable => {
@@ -1246,23 +1271,30 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     return opening ? actions : <div className="controls study-card-controls" aria-label="Card actions">{actions}</div>;
   };
 
-  useEffect(() => {
-    if (!lastTactic) return;
-    // This optional lookup follows a settled result. It can outlive Next and
-    // never adds a wait to grading, progression, or the next prompt.
+  // The open editor may still point at an earlier result. Only refresh
+  // its address, never the private text or an unresolved Save.
+  const noteTarget = noteAddress ?? lastTactic;
+  const hideTarget = hidesTacticNote(card, noteTarget);
+  useLayoutEffect(() => {
+    if (!noteTarget || hideTarget) return;
+    const conceal = () => setLastTacticNote(null);
     return visibleRead(async signal => {
       try {
-        await checkStudyNoteAddress(lastTactic, signal);
-        if (!signal.aborted) setLastTacticNote(lastTactic);
-      } catch {
-        // An unavailable note or a tactic without a game has no Study effect.
+        await checkStudyNoteAddress(noteTarget, signal);
+        if (!signal.aborted) setLastTacticNote(noteTarget);
+      } catch (failure) {
+        if (signal.aborted) return;
+        conceal();
+        if (failure.code === "opening_answer_withheld" || failure.status === 404) {
+          setNoteAddress(open => open === noteTarget ? null : open);
+        }
       }
-    });
-  }, [lastTactic]);
+    }, 5000, { clearOnDisclosure: conceal });
+  }, [noteTarget, hideTarget]);
 
   const atResult = Boolean(card?.result || card?.puzzle?.result);
-  const hidesPreviousNote = hidesTacticNote(card, lastTacticNote);
-  const activeNote = lastTacticNote?.dataset === recoveryDataset && !staleDataset && !hidesPreviousNote && lastTacticNote;
+  const activeNote = lastTacticNote === lastTactic && lastTacticNote?.dataset === recoveryDataset &&
+    !staleDataset && !hideTarget && lastTacticNote;
   const showingTacticResult = atResult && activeNote && card.attempt === activeNote.attempt;
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
     onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
@@ -1292,6 +1324,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     {exercise}
   </FloatingActionMenu>{noteAddress && !hideOpenNote &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
+      concealed={visibility.withheld || lastTacticNote !== noteAddress || Boolean(staleDataset)}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}
   </MistakeSaveJournal></div></>;
   const savedCommandRecovery = <>
@@ -1370,6 +1403,12 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     : <div className="error" role="alert">{error.message}{" "}
       <button disabled={pending} onClick={() => run(retry.current)}>{error.studyNext ? "Retry next card" : "Retry"}</button>
     </div>);
+  if (visibility.withheld) return withNote(<>
+    <p role="status">{visibility.message}</p>
+    {opening ? <ActionMenuSlot group="session" keepOpen>{focusControls}</ActionMenuSlot> : focusControls}
+    {continuationError}
+    {savedCommandRecovery}
+  </>);
   if (returningToStudy) return withNote(<ExerciseLayout label="Study" top={heading}
     board={<div className="study-board-wait">
       {readStatus || continuationError || <p role="status">Returning to Study…</p>}
@@ -1401,16 +1440,11 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const canAnalyze = showLichessAnalysis && !studyCovered && !staleDataset;
   if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard analysisControls={analysisControls} key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback} allowDemonstration
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
-    onRefresh={() => run(refreshOpening)}
+    onAcceptedWithoutView={onAcceptedWithoutView} onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
     heading={heading} cardActions={cardActions}
-    onSolved={() => {
-      if (card.puzzle.payoff) {
-        const payoff = payoffDescription(card.puzzle.solution);
-        noticeId.current = notify(payoff.payoff ?? payoff.notation.split(" ").at(-1), tacticPayoffNoticeMs);
-      }
-      return next(card.attempt);
-    }}
+    canPresentFeedback={() => !visibility.retired()}
+    onSolved={() => next(card.attempt)}
     blocked={pending || Boolean(noteAddress || error || staleDataset)} holdContinuation={studyCovered}
     pauseContinuation={actionMenuOpen}
     continuation={<>{showingTacticResult && noteButton}

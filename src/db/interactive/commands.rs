@@ -1,4 +1,4 @@
-use super::{Command, Writer};
+use super::{Command, Writer, practice};
 use crate::{
     book_miss, catalog, db, full_line, game_feedback, job_store, jobs, lichess_play, opening_miss,
     coverage_defaults, opening_playback, queue, queue_store, review, tactic_capture, tactic_import, uploads,
@@ -45,24 +45,23 @@ command!(
         })
     }
 );
-command!(
-    pack_start,
-    lichess_play::Start,
-    crate::study::FullLineView,
-    lichess_play::start
-);
-command!(
-    pack_move,
-    full_line::Move,
-    full_line::MoveReply,
-    |db, input| review::move_full_line(
-        db,
-        input,
-        review::FullLineSurface::Tactics {
-            first_card: lichess_play::first_card
-        }
-    )
-);
+pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<Vec<u8>> {
+    let request = input.request().to_owned();
+    let dataset = input.dataset().to_owned();
+    let play = writer.foreground(move |db| lichess_play::accept_start(db, input)).await?;
+    practice::start(database, dataset, request, play).await
+}
+
+pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<Vec<u8>> {
+    let (play, step) = (input.play, input.step);
+    let dataset = input.dataset.clone();
+    let accepted = writer.foreground(move |db| review::accept_move(
+        db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
+        chrono::Utc::now().timestamp(),
+    )).await?;
+    practice::movement(database, dataset, play, step, accepted).await
+}
+
 command!(
     prepare_book_misses,
     book_miss::RunCommand,
@@ -176,15 +175,7 @@ pub(crate) fn apply_repertoire_rename(
     input: (String, String, catalog::RenameRepertoire),
 ) -> Result<catalog::RenameResult> {
     let tx = db.transaction()?;
-    let (result, accepted) = catalog::rename_repertoire_in(&tx, input)?;
-    if let Some(name) = accepted {
-        crate::opening_line::refresh_issued_repertoire_label(
-            &tx,
-            &name.repertoire,
-            &name.color,
-            &name.name,
-        )?;
-    }
+    let result = catalog::rename_repertoire_in(&tx, input)?;
     tx.commit()?;
     Ok(result)
 }
@@ -253,7 +244,7 @@ pub(crate) struct Capture {
     pub(crate) permit: Option<SemaphorePermit<'static>>,
 }
 
-command!(capture, Capture, Value, |db, capture| {
+command!(capture, Capture, tactic_capture::Receipt, |db, capture| {
     let Capture {
         key,
         puzzle,
@@ -280,7 +271,7 @@ impl CaptureReceipts {
         &self,
         key: &tactic_capture::Key,
         stopped: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<tactic_capture::Receipt>> {
         key.receipt(&preparation_reader(&self.0, stopped)?)
     }
 }
@@ -351,5 +342,10 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     Ok(json!({"id":id}))
 });
 
-command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, crate::game_puzzles::start);
+pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<Vec<u8>> {
+    let request = input.request().to_owned();
+    let dataset = input.dataset().to_owned();
+    let play = writer.foreground(move |db| crate::game_puzzles::accept_start(db, input)).await?;
+    practice::start(database, dataset, request, play).await
+}
 command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

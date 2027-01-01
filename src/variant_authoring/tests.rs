@@ -13,6 +13,7 @@ use std::{
 
 #[derive(Default)]
 struct ComparisonGate {
+    evaluate: AtomicBool,
     hold: AtomicBool,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -55,7 +56,24 @@ async fn comparison_engine(
                     gate.release.notified().await;
                 }
             }
-            let _ = wire::send(&mut stream, &wire::ReplyComparison::Busy).await;
+            let reply = if gate.as_ref().is_some_and(|g| g.evaluate.load(Ordering::SeqCst)) {
+                let wire::EngineMode::CompareReplies { moves, .. } = request.mode else { unreachable!() };
+                let score = wire::Score::Centipawns { white: 32 };
+                let best = wire::Root { first_move: moves[0].clone(), score: score.clone() };
+                let lines = moves.into_iter().map(|first_move| {
+                    let mut variation = vec![first_move.clone()];
+                    if first_move == "d2d4" {
+                        variation.extend(["e5d4".to_string(), "f3d4".to_string()]);
+                    }
+                    wire::ReplyLine { first_move, variation, score: score.clone() }
+                }).collect();
+                wire::ReplyComparison::Evaluated {
+                    engine: "fixture".into(), depth: wire::REPLY_COMPARISON_DEPTH, best, lines,
+                }
+            } else {
+                wire::ReplyComparison::Busy
+            };
+            let _ = wire::send(&mut stream, &reply).await;
         }
     });
     Ok((owner, calls, server))
@@ -886,6 +904,42 @@ async fn http_variant_saves_are_fenced_and_replay_without_publishing_cards() -> 
         let accepted_replay = json!({"draft":{"address":accepted["address"],"pgn":"1. e4 e5 2. Nf3 Nc6 3. Bb5"},
             "command":accepted["command"],"dataset":dataset});
         assert_eq!(post("/save", accepted_replay).await?.error_for_status()?.json::<Value>().await?, accepted);
+
+        // The override itself is visible. Only the engine continuation
+        // exposes the decision after 3.d4 exd4, issued during analysis.
+        writer.foreground(|db| crate::study_store::issue(db, None)).await?;
+        gate.evaluate.store(true, Ordering::SeqCst);
+        let allowed = post("/compare", envelope.clone()).await?.error_for_status()?.json::<Value>().await?;
+        let lines = allowed["evaluation"]["lines"].as_array().context("comparison lines")?;
+        assert!(lines.iter().any(|line| line["variation"] == json!(["d2d4","e5d4","f3d4"])));
+        let later = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. d4 exd4")?.main;
+        let later_board = chess::board_at(&later, later.moves.len())?;
+        let later_route = chess::Route { fen: chess::fen(&later_board), moves: vec!["f3d4".into()] };
+        gate.hold.store(true, Ordering::SeqCst);
+        let issue_during_search = async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified()).await?;
+            let result = writer.foreground(move |db| {
+                let tx = db.transaction()?;
+                let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                    name: "Analysis continuation", route: &later_route, answers: &later_route.moves, source: None,
+                })?, None)?;
+                crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+                crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+                tx.commit()?;
+                Ok(())
+            }).await;
+            gate.release.notify_one();
+            result
+        };
+        let (returned, issued) = tokio::join!(post("/compare", envelope.clone()), issue_during_search);
+        issued?;
+        let returned = returned?;
+        assert_eq!(returned.status(), StatusCode::CONFLICT, "comparison exposed an engine continuation");
+        assert_eq!(returned.json::<Value>().await?, withheld);
+        writer.foreground(|db| crate::study_store::issue(db, None)).await?;
+        let restored = post("/compare", envelope).await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(restored, allowed);
+        assert_eq!(basis(&db, &base, "white", id)?, observed);
         Ok(())
     }
     .await;

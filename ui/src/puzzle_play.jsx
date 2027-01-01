@@ -10,7 +10,7 @@ import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { api, commandAttempt, visibleRead } from "./api.js";
+import { readWorkspaceView, readViewWithRetry, commandAttempt, visibleOpeningReport, subscribeOpeningDisclosure } from "./api.js";
 import { MoveSteps, AnalysisBoard, play, position, useBoardPlayback } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
@@ -111,13 +111,58 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
     position(solution, step).fen() === beforeFen;
 }
 
-export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset) {
+// From request admission through presentation, a disclosure change retires
+// permission to render the reply. The journal still owns exact settlement.
+// The collections observe the entire lifetime, including first Start, reads
+// suspended on journal work and a delivery inherited from a departed mount.
+let permission = {};
+const received = new WeakMap();
+export function usePracticeVisibility() {
+  useLayoutEffect(() => {
+    const retire = () => { permission = {}; };
+    const stop = subscribeOpeningDisclosure(retire);
+    document.addEventListener("visibilitychange", retire);
+    return () => {
+      retire();
+      stop();
+      document.removeEventListener("visibilitychange", retire);
+    };
+  }, []);
+}
+
+function obsolete(view) {
+  return received.has(view) && received.get(view) !== permission;
+}
+
+export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset, send = commandAttempt) {
   let reply = null;
   try {
     const start = scope === "game-puzzles" ? "tactics/game-puzzles/start" : "tactics/plays";
     const url = command.kind === "start" ? start : endpoint[scope];
-    const body = await commandAttempt(url, command.intent);
-    reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
+    const basis = permission;
+    const body = await send(url, command.intent);
+    const { dataset, play, step } = command.intent;
+    if (command.kind === "move" && body?.accepted === true) {
+      if (!["opening_answer_withheld", "view_unavailable"].includes(body.code) ||
+          body.dataset !== dataset || body.play !== play || body.step !== step) {
+        throw new Error("The puzzle reply was incomplete. Retry.");
+      }
+      await resolvePuzzleCommand(scope, command).catch(() => {});
+      return body;
+    }
+    if (scope !== "study" && command.kind === "start" && body?.accepted === true) {
+      if (!["opening_answer_withheld", "view_unavailable"].includes(body.code) ||
+          body.dataset !== dataset || body.request !== command.intent.request ||
+          !Number.isSafeInteger(body.play) || body.play < 1) {
+        throw new Error("The puzzle start receipt did not match. Retry.");
+      }
+      // Only the confirmed address crosses into recovery. Never display receipt data as a board.
+      reply = { dataset, play: body.play, acceptedRequest: body.request,
+        puzzle: command.intent.puzzle, practice: command.intent.practice };
+    } else {
+      reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
+      if (scope !== "study") received.set(reply, basis);
+    }
   } catch (error) {
     if (error.code === "stale_dataset" && scope === "study") {
       onStaleDataset?.(command.intent.dataset);
@@ -218,27 +263,120 @@ export async function* iteratePuzzleRecovery(scope, input) {
   return false;
 }
 
+// Re-enter the selected resume path once, never a fresh Start. The next
+// withheld response schedules its own retry, or navigation retires it.
+// An addressed play has one physical delivery slot across both collections,
+// including after a component remounts or switches to another play.
+export async function readPracticePlay(id, signal, retry = true) {
+  const basis = permission;
+  const key = "tactics/plays";
+  const path = key + "/" + id;
+  const value = await (retry ? readViewWithRetry(path, signal, key) : readWorkspaceView(path, signal, { key }));
+  if (value && typeof value === "object") received.set(value, basis);
+  return value;
+}
+
+export function useWithheldResume(issue, retry) {
+  const latest = useRef(retry);
+  latest.current = retry;
+  useEffect(() => {
+    if (issue?.code !== "opening_answer_withheld") return;
+    let sent = false;
+    function wake() {
+      if (!sent && !document.hidden) {
+        sent = true;
+        latest.current();
+      }
+    }
+    const unsubscribe = subscribeOpeningDisclosure(wake);
+    const timer = setTimeout(wake, 5000);
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      clearTimeout(timer);
+      unsubscribe();
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [issue]);
+}
+
 function useTacticDemonstration(view, reading) {
   const [saved, setSaved] = useState(null);
   const fen = view.result && view.solution.fen;
   const key = fen ? JSON.stringify([view.dataset, view.play, fen, view.solution.moves]) : null;
   const completed = Boolean(key && saved?.key === key);
   useEffect(() => {
-    if (!reading || !key || completed) return;
-    return visibleRead(async signal => {
+    if (!reading || !key) { setSaved(null); return; }
+    return visibleOpeningReport(async signal => {
       try {
         const [dataset, playId, , settledMoves] = JSON.parse(key);
-        const proof = await api(`tactics/demonstrations/${playId}?dataset=${encodeURIComponent(dataset)}`, undefined, signal);
+        const proof = await readWorkspaceView(`tactics/demonstrations/${playId}?dataset=${encodeURIComponent(dataset)}`,
+          signal, { key: "tactics/demonstrations" });
         if (signal.aborted || !Number.isInteger(proof?.gain) || proof.gain < 1 ||
             !Array.isArray(proof.moves) || proof.moves.length < 1 || proof.moves.length > 12 ||
-            !proof.moves.every(isMove) || !settledMoves.every((move, ply) => proof.moves[ply] === move)) return;
+            !proof.moves.every(isMove) || !settledMoves.every((move, ply) => proof.moves[ply] === move)) {
+          if (!signal.aborted) setSaved(null);
+          return;
+        }
         const route = { fen, moves: proof.moves };
         position(route);
         setSaved({ key, route, gain: proof.gain });
-      } catch { /* The published solution remains available. */ }
-    });
-  }, [reading, key, fen, completed]);
-  return completed ? saved : null;
+      } catch { if (!signal.aborted) setSaved(null); }
+    }, 5000, () => setSaved(null)).stop;
+  }, [reading, key, fen]);
+  return reading && completed ? saved : null;
+}
+
+// A completed Practice reply is a report. An accepted, protected receipt
+// settles its journal immediately and projects only through the addressed GET.
+function usePracticeReport(view, scope, onView) {
+  const [accepted, setAccepted] = useState(null);
+  const [message, setMessage] = useState("");
+  const [denied, setDenied] = useState(false);
+  const restore = useRef(onView);
+  restore.current = onView;
+  const waiting = accepted === view;
+  useLayoutEffect(() => {
+    // A nonzero step already displays an issued prefix and opponent arrow.
+    if (scope === "study") return;
+    const delayed = obsolete(view);
+    if (!waiting && !delayed && !view.result && view.step === 0) return;
+    let fresh = !waiting && !delayed && !document.hidden;
+    const clear = () => {
+      fresh = false;
+      setMessage("Checking puzzle…");
+    };
+    if (delayed || document.hidden) clear();
+    return visibleOpeningReport(async signal => {
+      if (fresh) { fresh = false; return; }
+      try {
+        const next = decodePuzzle(await readPracticePlay(view.play, signal, false), scope,
+          { dataset: view.dataset, play: view.play, puzzle: view.puzzle });
+        if (signal.aborted || obsolete(next)) return;
+        if (waiting && (view.correction ? !(next.correction?.step > view.correction.step) :
+            !next.result && next.step <= view.step)) throw new Error("Move still pending.");
+        if (waiting || delayed || next.step !== view.step || next.result?.rating !== view.result?.rating ||
+            next.correction?.step > (view.correction?.step ?? -1)) restore.current(next);
+        else received.set(view, permission);
+        setAccepted(null);
+        setDenied(false);
+        setMessage("");
+      } catch (error) {
+        if (signal.aborted) return;
+        setDenied(true);
+        setMessage(error.code === "opening_answer_withheld" ?
+          "Finish the active Study exercise to see this puzzle." : "Reconnecting to Tempo…");
+      }
+    }, 5000, clear).stop;
+  }, [scope, view, waiting]);
+  const basis = permission;
+  const checking = scope !== "study" && (view.result || view.step > 0) && obsolete(view);
+  return { denied, message: message || (waiting ? "Move saved. Checking puzzle…" : checking ? "Checking puzzle…" : ""),
+    withhold: () => setAccepted(view),
+    corrected(correction) {
+      const next = { ...view, correction };
+      if (scope !== "study") received.set(next, basis);
+      onView(next);
+    } };
 }
 
 function PracticeStudyFeedback({ result }) {
@@ -262,9 +400,12 @@ function PracticeStudyFeedback({ result }) {
 
 export function PuzzleBoard({
   tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onCorrected,
-  onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
+  onStaleDataset, onAcceptedWithoutView, canPresentFeedback, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
   allowDemonstration = false, analysisControls,
 }) {
+  const report = usePracticeReport(view, scope, onView);
+  const canReadDemo = !blocked && !holdContinuation && !report.denied;
+  blocked ||= Boolean(report.message);
   const [delivery, setDelivery] = useState(null);
   const inFlight = useRef(null);
   const mounted = useRef(false);
@@ -324,7 +465,13 @@ export function PuzzleBoard({
       const next = deliver ? await deliver(saved) :
         await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
+      if (next?.accepted === true || scope !== "study" && next && (document.hidden || obsolete(next))) {
+        return scope === "study" ? onAcceptedWithoutView() : report.withhold();
+      }
       if (next) {
+        // Study must settle this exact reply even if a peer retired the
+        // feedback while it was in flight. Its Current check owns display.
+        if (scope === "study" && !canPresentFeedback?.()) return onView(next);
         if (next.result?.rating === "Again") {
           const corrected = new Chess(next.fen);
           sounds.play(moveCue(play(corrected, next.solution.moves[next.step]), corrected));
@@ -352,8 +499,9 @@ export function PuzzleBoard({
     onStep: step => { if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
       step.move.color === view.color[0] ? "move-self" : "move-opponent")); } });
   const correctionMove = useCorrectionMove({ dataset: view.dataset, activity: view.play, correction,
+    onWithheld: scope === "study" ? onAcceptedWithoutView : report.withhold,
     endpoint: scope === "study" ? "study/puzzle-correction" : "tactics/plays/correction",
-    onView: next => onView({...view, correction: next}) });
+    onView: report.corrected });
   const outcome = correcting && correction.step === 0 ? "wrong"
     : correction && !correcting ? "corrected" : view.result?.rating === "Good" ? "correct" : null;
   const cue = useLearningFeedback(outcome ? `${view.dataset}/${view.play}/${view.step}/${correction?.step ?? ""}` : null,
@@ -363,19 +511,20 @@ export function PuzzleBoard({
   const flipIdentity = `${scope}/${view.dataset}/${view.play}`;
   const look = usePracticeLook(["puzzle", flipIdentity]);
   const [review, setReview] = useState(null);
-  const reviewPly = finished && review?.decision === decision ? review.ply : null;
+  const requestedPly = finished && review?.decision === decision ? review.ply : null;
   const proceed = view.result?.rating === "Good" ? onSolved
     : view.result?.rating === "Again" && correction?.guide === null ? onCorrected : undefined;
   const seek = ply => setReview({ decision, ply });
   useSuccessContinuation(proceed ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || reviewPly !== null ||
+    report.denied || blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || requestedPly !== null ||
       correctionMove.pending || motion.moving || motion.previewed, proceed);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
   const demonstration = useTacticDemonstration(view,
-    allowDemonstration && reviewPly !== null && !blocked && !holdContinuation);
+    allowDemonstration && requestedPly !== null && canReadDemo);
   const reviewRoute = demonstration?.route ?? view.solution;
+  const reviewPly = requestedPly === null ? null : Math.min(requestedPly, reviewRoute.moves.length);
   const payoff = finished && view.payoff && !demonstration ? payoffDescription(view.solution) : null;
   const answerIndex = finished ? (failed ? view.step : 2 * Math.floor((view.step - 1) / 2)) : null;
   const answerFen = finished ? (failed ? view.fen : position(view.solution, answerIndex).fen()) : null;
@@ -417,6 +566,7 @@ export function PuzzleBoard({
     locked={blocked || pending || Boolean(issue) || correctionMove.pending || motion.moving || motion.previewed || correcting && cue.waiting} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
     onClick={() => run(addressedDelivery.operation.retry)}>Retry</button></span>;
+  if (report.message) return <>{heading}<p role="status">{report.message}</p>{children}</>;
   return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board} detailIdentity={view.play}
     top={scope === "study" ? heading : undefined}>
     {scope !== "study" && heading}

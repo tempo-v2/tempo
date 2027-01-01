@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { visibleRead, readView } from "./api.js";
+import { visibleOpeningReport, readWorkspaceView } from "./api.js";
 
 const artwork = new Map([
   ["checkmate", ["checkmate", "Checkmate"]],
@@ -42,17 +42,19 @@ export function useMoveGlyphs(kind, dataset, id, step, visible) {
   const path = visible ? `move-glyphs/${kind}/${id}?` + new URLSearchParams({ dataset, step }) : null;
   const [saved, setSaved] = useState(null);
   useEffect(() => {
+    setSaved(null);
     if (!path) return;
-    return visibleRead(async signal => {
-      setSaved(null);
+    return visibleOpeningReport(async signal => {
       try {
-        const result = await readView(path, signal);
+        const result = await readWorkspaceView(path, signal, { key: "move-glyphs" });
         if (!signal.aborted && Array.isArray(result?.move) && Array.isArray(result?.played) &&
-            result.move.length <= 4 && result.played.length <= 4) setSaved({ path, ...result });
+            result.move.length <= 4 && result.played.length <= 4) {
+          setSaved({ path, move: result.move, played: result.played });
+        } else if (!signal.aborted) setSaved(null);
       } catch {
-        // The accepted result is already visible.
+        if (!signal.aborted) setSaved(null);
       }
-    }, undefined, { refreshOnReturn: true });
+    }, 5000, () => setSaved(null)).stop;
   }, [path]);
   return path && saved?.path === path ? saved : null;
 }

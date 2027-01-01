@@ -122,6 +122,11 @@ impl State {
 
     pub fn changed(&mut self) {
         self.revision += 1;
+        self.expire_prompt();
+    }
+
+    /// A passive Current projection keeps the revision that Leave addresses.
+    pub fn expire_prompt(&mut self) {
         self.phase = Phase::Changed;
         self.role = None;
         self.feedback = None;

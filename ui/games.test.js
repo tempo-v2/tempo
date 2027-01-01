@@ -20,10 +20,11 @@ test("Games upload preflight counts the exact encoded JSON envelope", () => {
   }
 });
 
-async function gamesComponent() {
+async function gamesComponent(name = "Games") {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
-    entryPoints: ["src/games.jsx"],
+    stdin: { contents: 'export * from "./src/games.jsx"; export * from "./src/tactical_trends.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
     bundle: true,
     platform: "node",
     format: "cjs",
@@ -34,10 +35,15 @@ async function gamesComponent() {
   const module = { exports: {} };
   const load = new Function("require", "module", "exports", bundle.text);
   load(createRequire(import.meta.url), module, module.exports);
-  return module.exports.Games;
+  return module.exports[name];
 }
 
-test("mounted Games keeps archive browsing independent of Runner job status", async t => {
+test("mounted Games keeps archive browsing independent of Runner job status", exerciseArchive);
+test("mounted Games holds the physical job status read across visibility changes", t => exerciseArchive(t, true));
+
+test("mounted Games retains the archive delivery across remounts", t => exerciseArchive(t, false, true));
+
+async function exerciseArchive(t, holdJobs = false, holdArchive = false) {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -49,6 +55,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const Games = await gamesComponent();
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const archiveRequests = [];
+    const holdPage = Promise.withResolvers();
     let game = { id: "first-game", white: "Learner", black: "Opponent", played_on: "2026.11.01",
       learner_color: "white", dataset: "profile", route: { fen: "", moves: ["e2e4"] } };
     const loadedGames = Array.from({ length: 20 }, (_, index) => {
@@ -63,6 +70,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const jobReplies = [[job], [{ ...job, status: "done", added: 3 }], { invalid: true }, [null]];
     let jobsReads = 0;
     let jobDeliveries = 0;
+    const heldJobs = Promise.withResolvers();
     let networkDeliveries = 0;
     const threatRequests = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -72,11 +80,15 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
         case "/api/context": return Response.json({ dataset: "profile" });
         case "/api/games/jobs":
           jobDeliveries += 1;
+          if (holdJobs && jobDeliveries === 1) await heldJobs.promise;
           return jobsReads < jobReplies.length
             ? Response.json(jobReplies[jobsReads++])
             : Response.json({ code: "view_unavailable" }, { status: 503 });
         case "/api/games": {
           archiveRequests.push(request.search);
+          if (holdArchive && archiveRequests.length === 1) {
+            return { ok: true, status: 200, headers:new Headers({"x-tempo-archive-basis":basis}), json: () => holdPage.promise };
+          }
           const headers = { "x-tempo-archive-basis": basis };
           return request.searchParams.get("known_basis") === basis
             ? new Response(null, { status: 204, headers })
@@ -101,7 +113,35 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const advance = milliseconds => act(async () => { t.mock.timers.tick(milliseconds); });
 
     await act(async () => { root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })); });
+    if (holdArchive) {
+      try {
+        for (const key of ["a","b"]) await act(async () => {
+          root.render(createElement(Games, { key, sounds: {cancel(){},play(){}} }));
+        });
+        assert.equal(archiveRequests.length, 1, "unsettled page decoder outlives the previous Games mount");
+        assert.equal(jobDeliveries, 3, "job status remains independent");
+        await act(async () => holdPage.resolve([{ ...game, white:"Retired" }]));
+        assert.deepEqual(archiveRequests, ["",""]);
+        assert.equal(archivedGame(), "Learner vs Opponent");
+      } finally { holdPage.resolve([]); }
+      return;
+    }
     assert.equal(archivedGame(), "Learner vs Opponent");
+    if (holdJobs) {
+      for (const hidden of [true, false, true, false]) {
+        await act(async () => {
+          document.hidden = hidden;
+          document.dispatchEvent(new window.Event("visibilitychange"));
+        });
+        await advance(1);
+      }
+      assert.equal(jobDeliveries, 1, "an aborted header wait still holds its slot");
+      assert.equal(archivedGame(), "Learner vs Opponent");
+      await act(async () => heldJobs.resolve());
+      assert.equal(jobDeliveries, 2);
+      assert.match(scanStatus(), /3 new|3 added|Added 3|3 games/);
+      return;
+    }
     assert.match(scanStatus(), /Scanning archive/);
     assert.deepEqual(archiveRequests, [""]);
 
@@ -172,7 +212,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     delete globalThis.requestAnimationFrame;
     delete globalThis.cancelAnimationFrame;
   }
-});
+}
 
 test("mounted Games requests a new replay threat independently of its automatic Stockfish review", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
@@ -718,6 +758,15 @@ test("mounted Games labels only the immutable played move when analyzing a misse
     assert.deepEqual(annotations(), ["Ra2"], "The original game move remains annotated at the shared prefix");
     await click("Next move");
     assert.deepEqual(annotations(), [], "Stepping back into the detector branch must not annotate its continuation");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1... Kf7 2. Rxe5";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /Rxe5/, "the report branch remains available for analysis");
+    assert.ok(!button("Add analysis line to repertoire"), "a report variation cannot become a raw game draft");
     await click("Back to game");
     await click("Played continuation · Ra2");
     await click("Analyze position");
@@ -809,6 +858,7 @@ test("mounted Games preserves the addressed comparison repertoire when authoring
     await click("Add imported branches to repertoire");
     assert.deepEqual(handoffs, [{ fen: line.route.fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6"],
       variations: [["e2e4", "c7c5", "g1f3", "e7e6"]], start_at: 2, dataset: game.dataset, color: "white",
+      savedRef: { kind: "edit", dataset: game.dataset, ...similar, id: line.id, revision: line.revision },
       destination: { id: second.id, color: "white", example_line: line.name }, source: "game" }]);
   } finally {
     await act(async () => root.unmount());
@@ -831,7 +881,7 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
     route: { fen: "", moves: ["e2e4"] } };
   const date = "2026-12-27";
   const requests = [], unexpected = [];
-  let revision = 1, stop, hold = false, active = 0, peak = 0;
+  let revision = 1, stop, hold = false, active = 0, peak = 0, denied = false;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const { pathname, searchParams } = new URL(path, "http://tempo.test");
@@ -860,6 +910,7 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
             { day: date, motif: "Pin", found: 0, missed: 3, equivalent: 0 }] });
       case "/api/games/tactical-opportunities":
         requests.push(query);
+        if (denied) return Response.json({ code: "opening_answer_withheld", error: "Hidden during Study" }, { status: 409 });
         if (query.cursor) return Response.json({ error: "Stale results" }, { status: 409 });
         return Response.json({ dataset: game.dataset, revision, next: "opaque", items: [
           { game: game.id, white: game.white, black: game.black, day: date, ply: 0,
@@ -898,6 +949,14 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
     await act(async () => document.querySelector(".trend-game").click());
     assert.match(document.querySelector('[aria-label="Tactical opportunity"]').textContent, /Fork · Found.*Verified move · e4/);
     assert.deepEqual(requests.at(-1), { dataset: "profile" });
+    denied = true;
+    await advance(5000);
+    assert.ok(!document.querySelector('[aria-label="Tactical opportunity"]'));
+    assert.match(document.body.textContent, /Hidden during Study/);
+    assert.equal(accuracy(), "100.0%");
+    denied = false;
+    await advance(5000);
+    assert.match(document.querySelector('[aria-label="Tactical opportunity"]').textContent, /Verified move · e4/);
     await click("Next page");
     assert.equal(requests.at(-1).cursor, "opaque");
     assert.match(document.body.textContent, /Analysis has changed/);
@@ -933,17 +992,26 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
       document.hidden = false;
       document.dispatchEvent(new window.Event("visibilitychange"));
     });
-    assert.equal(requests.length, before + 1);
+    assert.deepEqual(requests.slice(before).map(request => request.range ?? request.outcome).sort(), ["90", "found"]);
     await click("All games");
     assert.equal(stop.aborted, true);
     await advance(30000);
-    assert.equal(requests.length, before + 1);
+    assert.equal(requests.length, before + 2);
 
     hold = false;
-    await act(async () => root.render(null));
-    const jump = { source: "tactical-trends", id: game.id, dataset: game.dataset, ply: 0, motif: "Fork",
-      played: "e2e4", movement: "e2e4", continuation: ["e2e4"], trendOutcome: "Found" };
+    const Dashboard = await gamesComponent("TacticalTrends");
+    let jump;
+    await act(async () => root.render(createElement(Dashboard, { dataset: game.dataset,
+      open: address => { jump = { ...address, source: "tactical-trends" }; } })));
+    await click("View period opportunities");
+    await act(async () => document.querySelector(".trend-game").click());
+    assert.deepEqual(Object.keys(jump).sort(), ["dataset", "id", "ply", "report", "source"]);
+    denied = true;
     await act(async () => root.render(createElement(Games, { jump, sounds: { cancel() {}, play() {} } })));
+    assert.ok(!document.querySelector('[aria-label="Tactical opportunity"]'));
+    assert.match(document.body.textContent, /Hidden during Study/);
+    denied = false;
+    await advance(5000);
     assert.match(document.querySelector('[aria-label="Tactical opportunity"]').textContent, /Fork · Found.*Verified move · e4/);
     await click("Show tactic · e4");
     assert.equal(document.querySelector('[aria-label="Tactical opportunity"] button[aria-pressed=true]').textContent,
@@ -958,3 +1026,142 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+for (const tab of ["Missed tactics", "Forks", "Better captures"]) {
+  test("mounted Games revalidates the retained solution and preserves played replay · " + tab, async t => {
+    const { document, window } = parseHTML("<html><body><main></main></body></html>");
+    t.after(installBoardGeometry(window));
+    window.matchMedia = () => ({ matches: true });
+    Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+    const root = createRoot(document.querySelector("main"));
+    const Games = await gamesComponent();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
+    globalThis.cancelAnimationFrame = clearTimeout;
+    const channels = new Set();
+    const original = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = class {
+      constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+      close() { channels.delete(this); }
+    };
+    t.after(async () => {
+      await act(async () => root.unmount());
+      globalThis.BroadcastChannel = original;
+      for (const key of ["window", "document", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
+      assert.equal(channels.size, 0);
+    });
+    const game = { id: "g", white: "A", black: "B", dataset: "d", learner_color: "white",
+      route: { fen: "4k3/8/8/8/8/n7/8/R6K w - - 0 1", moves: ["a1a2"] } };
+    const row = { ...game, ply: 0, piece: "rook", played: "a1a2", movement: "a1a3" };
+    const capture = tab === "Better captures";
+    const fork = tab === "Forks";
+    const solution = capture ? "Better capture · Rxa3" : fork ? "Correct fork · Rxa3" : "Show tactic · Rxa3";
+    const report = capture ? "archive/g/better-captures" : fork ? "forks" : "missed-tactics";
+    let denied = false, reads = 0, pending, finish, hold = false;
+    t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+      switch (new URL(path, "http://tempo.test").pathname) {
+        case "/api/context": return Response.json({ dataset: "d" });
+        case "/api/games": return Response.json([game], { headers: { "x-tempo-archive-basis": "v1" } });
+        case "/api/games/jobs": return Response.json([]);
+        case "/api/games/archive/g": return Response.json(game);
+        case "/api/games/tactic-scan-status": return Response.json({ dataset: "d", recovery: "done", scan: "scanned", qualification_pending: false });
+        case "/api/games/" + report:
+          reads++;
+          if (denied) return Response.json({ code: "opening_answer_withheld", error: "Hidden during Study" }, { status: 409 });
+          if (hold) {
+            pending = signal;
+            await new Promise(resolve => { finish = resolve; });
+          }
+          return Response.json(capture ? { dataset: "d", game: "g", moves: [row] } : fork ?
+            { moves: 2, games: 1, next: null, rows: [{ ...row, movement: "a1b1" }, row] } :
+            { dataset: "d", more: false, rows: [{ ...row, motif: "Pin", continuation: [row.movement] }] });
+        default: return Response.json({ status: "unavailable" });
+      }
+    });
+    const click = async label => {
+      const button = [...document.querySelectorAll("button")].find(b => b.textContent.includes(label) || b.getAttribute("aria-label")?.includes(label));
+      assert.ok(button, label + " in " + document.body.textContent);
+      await act(async () => button.click());
+    };
+    const advance = ms => act(async () => t.mock.timers.tick(ms));
+    const signal = () => act(async () => { for (const channel of [...channels]) channel.onmessage?.({}); });
+    await act(async () => root.render(createElement(Games, { sounds: { play() {}, cancel() {} } })));
+    if (capture) {
+      await click("A vs B");
+      const details = [...document.querySelectorAll("summary")].find(node => node.textContent === tab).parentElement;
+      await act(async () => {
+        details.open = true;
+        details.dispatchEvent(new window.Event("toggle"));
+      });
+    } else {
+      await click(tab);
+      if (fork) await advance(100);
+    }
+    const select = capture ? "Review 1." : fork ? "a1a3" : "Pin · A vs B";
+    await click(select);
+    await click(solution);
+    assert.equal(reads, 1);
+    denied = true;
+    await advance(5000);
+    assert.doesNotMatch(document.body.textContent, /Rxa3|a1a3|Pin · A|Rook fork/);
+    assert.match(document.body.textContent, /Hidden during Study/);
+    assert.ok(document.querySelector('[aria-label="Game details"]'));
+    await click("Next move");
+    assert.match(document.body.textContent, /Ra2/);
+    if (!fork && !capture) assert.match(document.body.textContent, /Candidate scan complete/);
+    denied = false;
+    await signal();
+    await click(select);
+    await click(solution);
+    hold = true;
+    await advance(5000);
+    assert.ok(pending && !pending.aborted);
+    await act(async () => {
+      document.hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(pending.aborted, true);
+    assert.doesNotMatch(document.body.textContent, /Rxa3|a1a3|Pin · A|Rook fork/);
+    hold = false;
+    denied = true;
+    await act(async () => {
+      finish();
+      document.hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.match(document.body.textContent, /Hidden during Study/);
+    assert.doesNotMatch(document.body.textContent, /Rxa3|a1a3/);
+    denied = false;
+    await advance(5000);
+    await click(select);
+    await click(solution);
+    await click("Analyze position");
+    assert.ok(document.querySelector('[aria-label="Move analysis"]'));
+    denied = true;
+    await signal();
+    assert.ok(!document.querySelector('[aria-label="Move analysis"]'), document.body.textContent);
+    assert.doesNotMatch(document.body.textContent, /Rxa3/);
+    denied = false;
+    await advance(5000);
+    assert.ok(document.querySelector('[aria-label="Move analysis"]'));
+    await click("Back to game");
+    const before = reads;
+    await advance(5000);
+    if (!capture) {
+      assert.equal(reads, before + 1, "replay and remounted list share one revalidation");
+      hold = true;
+      await advance(5000);
+      const held = reads;
+      assert.ok(!pending.aborted);
+      await advance(1000);
+      assert.equal(pending.aborted, true);
+      await advance(300);
+      assert.equal(reads, held, "a retry cannot overlap a timed-out report");
+      hold = false;
+      await signal();
+      assert.equal(reads, held);
+      await act(async () => finish());
+      assert.equal(reads, held + 1);
+    }
+  });
+}

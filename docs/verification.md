@@ -379,3 +379,51 @@ keeps its permit until physical cleanup. No browser request drives dispatch.
 Run the required boundary suite with the worker isolation test. Run
 `cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker native_review_and_live_analysis_overlap -- --ignored`
 with Stockfish installed for concurrent native searches.
+
+## Blind reports and optional work
+
+Run `tools/check.sh boundary` on the combined tree. Exercise an incomplete
+body for each Spar report, evidence and review entry point and for the
+opening miss preview and Patterns preparation routes. Reject a competing
+request before receiving its body. Verify recovery after expiry, cancellation
+and malformed input. Confirm a missing random cursor affects only the draw,
+an unreadable Leave projection cannot unsettle the handoff, and unprocessed
+pasted turns reveal no assessment. The scheduled report HTTP
+test issues a root prompt, a deeper prompt and a root prompt with a later
+archived departure. It checks direct and conditional delivery, saved miss
+evidence, exact replay, unrelated filters, archive playback and restoration.
+The mounted tests cover late replies, visibility changes and other tabs.
+Spar compares both saved and newly computed results and checks that positions
+beyond the compared prefix cannot suppress an unrelated result.
+
+The same gate denies display columns during opening issuance and resumption,
+denies successor maintenance during a tactic miss, delays optional commits,
+rejects incomplete layout definitions, replays failed scan projections and
+fails provider construction during local and remote Games work. Use disposable
+predecessor databases. Keep the original failures and restored passes with
+the exact candidate evidence.
+
+### Visible report admission
+
+Within one browser document, each operation below admits one physical
+delivery through fetch and JSON decoding. Changing a period, page, route or
+selection, leaving the screen and returning, or aborting the client wait
+does not free that slot. The visible caller discards obsolete results and
+coalesces refreshes. Other operations keep their own admission. An idle slot
+retains no payload. The server independently enforces its worker limits.
+
+| Area | Separate operations |
+|---|---|
+| Openings | Pattern totals, examples and preparation each have a slot. Consistency disclosure is shared with workspace observation. Manual and automatic consistency scans share a second slot. Browse uses one slot per dataset across prefixes. |
+| Library | Each selected repertoire endpoint and the personal puzzle list use one slot across pages. Selected puzzle lookup is separate. Card detail, analysis, puzzle edit and removal preview use the full addressed query across screens. |
+| Games | Opening review, feedback, Forks, Missed tactics, Better captures (including its context read) and Tactical opportunities each have a slot. Pasted comparison and repertoire response share one preview slot. Review status has its own slot. |
+| Study and Practice | Card notes, tactic feedback, comparison practice view, play resume and demonstration each have a slot. Both collections and visible reauthorization share the play slot. Explanation reads share a slot per lesson kind. |
+| Coverage | Priority first-page refresh, pagination after a save and the selected gap have separate slots. A held poll cannot block navigation after a confirmed save. A retry waits for the previous transport to settle. |
+| Spar | Route, departure, review status, catalog and report each have a slot. |
+
+Admission counts against the same client attempt deadline as delivery.
+The default is one second. Spar route allows two seconds, Spar review and
+report and consistency scans three seconds, pasted response and status six
+seconds. Pasted comparison uses the remaining lookup budget. A status wait
+can release the browser journal on cancellation. Journaled commands retain
+their original acceptance and recovery rules.

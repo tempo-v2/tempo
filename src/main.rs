@@ -719,9 +719,12 @@ async fn preview_opening_removal(
 
 async fn preview_opening_replacement(
     State(api): State<application::PreviewOpeningReplacement>,
-    Json(input): Json<opening_reply_edit::ReplaceReply>,
-) -> ViewResult {
-    api.read(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let reader = optional_read::Reader::OpeningRemovalPreview;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, deadline).await?;
+    Ok(api.read(admission, input).await.into_response())
 }
 
 async fn opening_edit_status(
@@ -980,9 +983,11 @@ async fn save_book_miss_settings(
 
 async fn preview_opening_miss(
     State(api): State<application::PreviewOpeningMiss>,
-    Json(input): Json<opening_miss::Preview>,
-) -> ViewResult {
-    api.preview_opening_miss(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::OpeningMissPreview;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(api.preview_opening_miss(admission, input).await.into_response())
 }
 
 async fn accept_opening_miss(
@@ -1045,7 +1050,7 @@ async fn save_pgn_capture(
     State(api): State<application::SavePgnCapture>,
     Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
     Json(command): Json<tactic_capture::Command<tactic_import::Input>>,
-) -> ApiResult {
+) -> ViewResult {
     api.save_pgn_capture(command, deadline - tactic_import::DELIVERY_TIME)
         .await
 }
@@ -1061,7 +1066,7 @@ async fn capture_receipt(
 async fn save_lichess_capture(
     State(api): State<application::SaveLichessCapture>,
     Json(command): Json<tactic_capture::Command<tactic_capture::LichessInput>>,
-) -> ApiResult {
+) -> ViewResult {
     api.save_lichess_capture(command).await
 }
 
@@ -1221,9 +1226,11 @@ async fn opening_patterns_read(
 
 async fn opening_patterns_prepare(
     State(api): State<application::OpeningPatterns>,
-    Json(scope): Json<opening_patterns::Scope>,
-) -> ApiResult {
-    api.prepare(scope).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::OpeningPatterns;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(api.prepare(admission, input).await.into_response())
 }
 
 async fn feedback_view(
@@ -1528,6 +1535,24 @@ async fn contrast_practice(
 ) -> ApiResult {
     api.apply(input, true).await
 }
+
+async fn contrast_practice_view(
+    State(api): State<application::ContrastPracticeView>,
+    request: Request,
+) -> impl IntoResponse {
+    let reader = optional_read::Reader::ContrastPracticeView;
+    let deadline = reader.deadline();
+    let response = match optional_read::Admission::new(reader, deadline) {
+        Err(error) => ApiError(error).into_response(),
+        Ok(admission) => match tokio::time::timeout_at(deadline.into(), Json::from_request(request, &())).await {
+            Ok(Ok(Json(input))) => api.read(admission, input).await.into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => ApiError(optional_read::Unavailable.into()).into_response(),
+        },
+    };
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], response)
+}
+
 #[derive(Deserialize)]
 struct NextBody {
     #[serde(flatten)]
@@ -1545,13 +1570,13 @@ async fn next_review(
 async fn answer(
     State(api): State<application::Answer>,
     Json(input): Json<study::AnswerWire>,
-) -> ApiResult {
+) -> ViewResult {
     api.answer(input).await
 }
 async fn opening_line_command(
     State(api): State<application::OpeningLineCommand>,
     Json(input): Json<opening_line::Command>,
-) -> ApiResult {
+) -> ViewResult {
     api.opening_line(input).await
 }
 async fn pack_index(State(api): State<application::PackIndex>) -> ViewResult {
@@ -1585,7 +1610,7 @@ async fn pack_resume(
 async fn pack_start(
     State(api): State<application::PackStart>,
     Json(input): Json<lichess_play::Start>,
-) -> ApiResult {
+) -> ViewResult {
     api.pack_start(input).await
 }
 async fn random_game_puzzle(
@@ -1603,7 +1628,7 @@ async fn game_puzzle_collection(
 async fn game_puzzle_start(
     State(api): State<application::GamePuzzleStart>,
     Json(input): Json<game_puzzles::Start>,
-) -> ApiResult {
+) -> ViewResult {
     api.start(input).await
 }
 async fn game_puzzle_archive(
@@ -1621,18 +1646,18 @@ async fn game_puzzle_archive_control(
 async fn pack_move(
     State(api): State<application::PackMove>,
     Json(input): Json<full_line::Move>,
-) -> ApiResult {
+) -> ViewResult {
     api.pack_move(input).await
 }
 async fn study_puzzle_move(
     State(api): State<application::StudyPuzzleMove>,
     Json(input): Json<full_line::Move>,
-) -> ApiResult {
+) -> ViewResult {
     api.study_puzzle_move(input).await
 }
-async fn answer_correction(State(api): State<application::AnswerCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
-async fn study_correction(State(api): State<application::StudyCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
-async fn practice_correction(State(api): State<application::PracticeCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
+async fn answer_correction(State(api): State<application::AnswerCorrection>, Json(input): Json<tactic_correction::Command>) -> ViewResult { api.call(input).await }
+async fn study_correction(State(api): State<application::StudyCorrection>, Json(input): Json<tactic_correction::Command>) -> ViewResult { api.call(input).await }
+async fn practice_correction(State(api): State<application::PracticeCorrection>, Json(input): Json<tactic_correction::Command>) -> ViewResult { api.call(input).await }
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
     receive_pgn_with_limit(
         slot,
@@ -2357,17 +2382,33 @@ async fn spar_read(State(op): State<application::SparRead>, axum::extract::Query
 async fn spar_command(State(op): State<application::SparCommand>, Json(command): Json<spar::Command>) -> ApiResult {
     op.call(command).await
 }
-async fn spar_evidence(State(op): State<application::SparEvidence>, Json(input): Json<spar::EvidenceRequest>) -> ApiResult {
-    op.call(input).await
+async fn spar_evidence(
+    State(op): State<application::SparEvidence>,
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::SparReport;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(op.call(admission, input).await.into_response())
 }
-async fn spar_review_start(State(op): State<application::SparReviewStart>, Json(input): Json<spar::review::Start>) -> ApiResult {
-    op.call(input).await
+async fn spar_review_start(
+    State(op): State<application::SparReviewStart>,
+    request: Request,
+) -> Result<Response, Response> {
+    let received = tokio::time::Instant::now();
+    let reader = optional_read::Reader::SparReport;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(op.call(received, admission, input).await.into_response())
 }
 async fn spar_review_status(State(op): State<application::SparReviewStatus>, Query(input): Query<spar::review::Address>) -> ViewResult {
     op.call(input).await
 }
-async fn spar_report(State(op): State<application::SparReport>, Json(input): Json<spar::ReportRequest>) -> ApiResult {
-    op.call(input).await
+async fn spar_report(
+    State(op): State<application::SparReport>,
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::SparReport;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(op.call(admission, input).await.into_response())
 }
 fn browser_routes(app: &App) -> Router<App> {
     let preparation = app.study_preparation();
@@ -2379,9 +2420,10 @@ fn browser_routes(app: &App) -> Router<App> {
         .merge(http_drill::routes().with_state(app.drill.clone()))
         .route("/api/openings/repertoires", get(repertoires))
         .route("/api/openings/mistake-notes", get(export_mistake_notes))
+        .route("/api/openings/mistake-notes/preview",
+            post(preview_mistake_notes).layer(DefaultBodyLimit::max(1024 * 1024)))
         .merge(Router::new()
             .route("/api/openings/mistake-notes", post(import_mistake_notes))
-            .route("/api/openings/mistake-notes/preview", post(preview_mistake_notes))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(app.note_receive(), receive_note_import)))
         .route(
@@ -2495,6 +2537,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/study/contrast", post(contrast_command).layer(axum::extract::DefaultBodyLimit::max(1024)))
         .route("/api/study/contrast/practice", post(contrast_practice).layer(axum::extract::DefaultBodyLimit::max(8192)))
+        .route("/api/study/contrast/practice/view", post(contrast_practice_view).layer(axum::extract::DefaultBodyLimit::max(8192)))
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))
@@ -2598,6 +2641,10 @@ fn browser_routes(app: &App) -> Router<App> {
             post(preview_opening_replacement).layer(DefaultBodyLimit::max(2048)),
         )
         .route("/api/openings/edit/status", get(opening_edit_status))
+        .route(
+            "/api/openings/consistency/disclosure",
+            get(http_analysis::repertoire_review_disclosure),
+        )
         .route(
             "/api/openings/consistency/scan",
             post(http_analysis::repertoire_review_scan).layer(DefaultBodyLimit::max(2048)),
@@ -5320,11 +5367,11 @@ mod preview_tests {
             let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
                 .await?.error_for_status()?.json().await?;
             let run = issued["opening"]["run"].as_i64().expect("issued opening");
-            assert_eq!(issued["opening"]["repertoire_label"], "Fixture");
+            assert!(issued["opening"].get("repertoire_label").is_none());
             assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
             let after_issued = name_reads.load(Ordering::Relaxed);
-            assert_eq!(after_issued, 0, "issuance reads the mandatory published Catalog head");
+            assert_eq!(after_issued, 0, "issuance must not read names");
             deny_name.store(true, Ordering::Relaxed);
             assert_eq!(post("next", json!({"after":null,"dataset":dataset})).await?
                 .error_for_status()?.json::<Value>().await?, issued);
@@ -5367,8 +5414,7 @@ mod preview_tests {
 
             let lock = Database::open(&database)?;
             lock.execute("UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)", [])?;
-            let mut stored_view = accepted["view"].clone();
-            stored_view["opening"]["repertoire_label"] = json!("Fixture");
+            let stored_view = accepted["view"].clone();
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, stored_view);
             lock.execute("UPDATE repertoire_choices SET example_line='Fixture'", [])?;
             lock.execute_batch("BEGIN EXCLUSIVE")?;
@@ -5387,11 +5433,8 @@ mod preview_tests {
                 "code":"view_unavailable", "error":"This view is temporarily unavailable."
             }));
             lock.execute_batch("ROLLBACK")?;
-            let mut resumed = current().await?.error_for_status()?.json::<Value>().await?;
-            assert_eq!(
-                resumed["opening"].as_object_mut().unwrap().remove("repertoire_label"),
-                Some(json!("Fixture"))
-            );
+            let resumed = current().await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(label_read(&dataset, run).await?.error_for_status()?.json::<Value>().await?, "Fixture");
             assert_eq!(resumed, accepted["view"]);
             let revision = accepted["view"]["opening"]["revision"].as_i64().expect("accepted revision");
             post("opening-line", json!({
@@ -6816,6 +6859,27 @@ mod preview_tests {
             .await?;
         assert_eq!(capture["id"], id);
         assert_eq!(capture["puzzle"]["route"]["fen"], FEN);
+        // A failed optional projection must never erase the authoritative Capture address.
+        let fixture = rusqlite::Connection::open(&database)?;
+        let token = capture["request"].as_str().unwrap();
+        let stored: String = fixture.query_row(
+            "SELECT reply FROM tactic_capture_receipts WHERE command=?1", [token], |row| row.get(0))?;
+        let replace = "UPDATE tactic_capture_receipts SET reply=?2 WHERE command=?1";
+        fixture.execute(replace, (token, "{}"))?;
+        let recovered: Value = client.get(format!("{base}/tactics/capture-receipts/{token}"))
+            .query(&[("dataset", &dataset)]).send().await?.error_for_status()?.json().await?;
+        let confirmed: Value = post("tactics/capture", command.clone()).await?.error_for_status()?.json().await?;
+        let held = json!({"request":token, "id":id, "withheld":true});
+        assert_eq!((recovered, confirmed), (held.clone(), held));
+        fixture.execute(replace, (token, stored))?;
+        // The projection may reopen a different database after acceptance.
+        let crossed = db::interactive::queries::capture_receipt(database.clone())
+            .deliver("different-library".into(), tactic_capture::Receipt {
+                request: token.into(), id: id.to_owned(),
+            }, Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(serde_json::from_slice::<Value>(&crossed)?,
+            json!({"request":capture["request"],"id":capture["id"],"withheld":true}));
         let decision: String = read.query_row(
             "SELECT decision FROM tactic_import_provenance WHERE json_extract(decision, '$.capture_request')=?1",
             [command["request"].as_str().unwrap()],
@@ -6829,16 +6893,14 @@ mod preview_tests {
 [FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
 
 1... c1=Q+ *"#;
-        post(
-            "tactics/capture",
-            json!({
-                "dataset": command["dataset"],
-                "request":"00000000-0000-4000-8000-000000000013",
-                "input":{"pgn":solver_first,"format":"chess_com_puzzle","setup_default":"main_line_parity"}
-            }),
-        )
-        .await?
-        .error_for_status()?;
+        let solver_command = json!({
+            "dataset": command["dataset"],
+            "request":"00000000-0000-4000-8000-000000000013",
+            "input":{"pgn":solver_first,"format":"chess_com_puzzle","setup_default":"main_line_parity"}
+        });
+        let solver_receipt = post("tactics/capture", solver_command.clone())
+            .await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(solver_receipt["puzzle"]["route"]["moves"], json!(["c2c1q"]));
         let clock_conflict = post(
             "tactics/capture",
             json!({
@@ -6922,10 +6984,27 @@ mod preview_tests {
         .json::<Value>()
         .await?;
         assert_eq!(captured["activity_mode"], "full_line", "{captured}");
+        let recover_solver = || client
+            .get(format!("{base}/tactics/capture-receipts/{}", solver_command["request"].as_str().unwrap()))
+            .query(&[("dataset", command["dataset"].as_str().unwrap())])
+            .send();
+        let hidden = json!({
+            "request":solver_command["request"], "id":solver_receipt["id"], "withheld":true
+        });
+        let before_hidden_reads = data_version()?;
+        assert_eq!(recover_solver().await?.error_for_status()?.json::<Value>().await?, hidden);
+        assert_eq!(post("tactics/capture", solver_command.clone()).await?
+            .error_for_status()?.json::<Value>().await?, hidden);
+        assert_eq!(post("tactics/capture", command.clone()).await?
+            .error_for_status()?.json::<Value>().await?, capture);
+        assert_eq!(data_version()?, before_hidden_reads);
         let move_reply = post("study/puzzle-move", json!({
             "dataset":captured["dataset"],"play":captured["puzzle"]["play"],"step":0,"played":"c2c1q"
         })).await?.error_for_status()?.json::<Value>().await?;
         assert_eq!(move_reply["result"]["rating"], "Good");
+        assert_eq!(recover_solver().await?.error_for_status()?.json::<Value>().await?, solver_receipt);
+        assert_eq!(post("tactics/capture", solver_command.clone()).await?
+            .error_for_status()?.json::<Value>().await?, solver_receipt);
         assert_eq!(engine_calls.load(SeqCst), calls_after_save);
         let replay = post("tactics/capture", command.clone())
             .await?
@@ -7518,8 +7597,8 @@ mod preview_tests {
             "report":"shutdown-gap", "gap":0, "pgn":"1. e4 e5 2. Nf3",
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
-            database.clone(), app.test_content_slots(), shutdown.clone(), request,
-            study_disclosure::withheld_opening_positions,
+            database.clone(), shutdown.clone(), gap_edit::ReadAdmission::preview()?,
+            request, study_disclosure::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
         shutdown.send_replace(true);
@@ -7529,11 +7608,14 @@ mod preview_tests {
         });
         let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
         let still_locked = lock_database(&database).is_err();
+        assert!(gap_edit::ReadAdmission::preview().is_err());
+        drop(gap_edit::ReadAdmission::correction()?);
         release.send(())?;
         if retained {
             tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
         }
         assert!(retained && still_locked, "Writer shut down before physical Gap preparation exited");
+        drop(gap_edit::ReadAdmission::preview()?);
         let _next_owner = lock_database(&database)?;
         Ok(())
     }
@@ -7562,7 +7644,7 @@ mod preview_tests {
             "repertoire":repertoire, "color":"white", "through":1,
             "route":{"fen":"","moves":[]},
         }))?;
-        let delivery = tokio::spawn(coverage::start(database.clone(), writer.clone(), stop, scan));
+        let delivery = tokio::spawn(coverage::start(database.clone(), writer.clone(), stop, coverage::ScanAdmission::reserve()?, scan));
         let pid = tokio::time::timeout(Duration::from_secs(2), running).await??;
         assert!(pid > 0);
         delivery.abort();
@@ -7574,12 +7656,14 @@ mod preview_tests {
         });
         let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
         let still_locked = lock_database(&database).is_err();
+        assert!(coverage::ScanAdmission::reserve().is_err());
         release.send(()).expect("Coverage reaper remained active");
         tokio::time::timeout(Duration::from_secs(3), exited).await??;
         if retained {
             tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
         }
         assert!(retained && still_locked, "Writer shut down before the Coverage child was reaped");
+        drop(coverage::ScanAdmission::reserve()?);
         let _next_owner = lock_database(&database)?;
         assert_eq!(Database::read(&database)?.query_row(
             "SELECT count(*) FROM coverage_report", [], |row| row.get::<_, usize>(0),
@@ -7919,6 +8003,62 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn coverage_reads_do_not_spend_command_preparation() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("independent-gap-reads.sqlite3");
+        let db = Database::init(&database)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let routes = router(Path::new("."), port, app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build()?;
+        let post = |route: &str, body: Value| {
+            client.post(format!("http://127.0.0.1:{port}/api/{route}")).json(&body)
+        };
+        let draft = json!({"report":"absent","gap":0,"pgn":"1. e4 e5"});
+        let mut deliveries = Vec::new();
+        for (route, body) in [
+            ("coverage/preview", draft.clone()),
+            ("coverage/correct", json!({"draft":draft,"position":"before"})),
+        ] {
+            let (entered, running) = oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            gap_edit::hold_shutdown_preparation(database.clone(), move || {
+                let _ = entered.send(());
+                let _ = held.recv_timeout(Duration::from_secs(6));
+            });
+            let delivery = tokio::spawn(post(route, body).send());
+            tokio::time::timeout(Duration::from_secs(2), running).await??;
+            deliveries.push((release, delivery));
+            assert_eq!(post(route, json!({})).send().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let dataset = db::dataset(&Database::read(&database)?)?;
+        let opening = json!({"name":"Independent","color":"white","dataset":dataset,
+            "request":"c06e0123-3141-4849-b001-c001cafe0001",
+            "route":{"fen":chess::fen(&chess::position("")?),"moves":["e2e4"]}});
+        let accepted = post("openings", opening.clone()).send().await?;
+        assert!(accepted.status().is_success(),
+            "optional Coverage reads denied opening Save: {}", accepted.status());
+        let receipt = accepted.json::<Value>().await?;
+        let replay = post("openings", opening).send().await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(receipt, replay, "the original Save must remain recoverable");
+        assert_eq!(app.test_content_slots().available_permits(), 2);
+        for (release, request) in deliveries {
+            release.send(())?;
+            let refused = request.await??;
+            assert!(!refused.status().is_success());
+            assert_ne!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let count = Database::read(&database)?.query_row(
+            "SELECT count(*) FROM authored_openings WHERE name='Independent'", [], |row| row.get::<_, i64>(0),
+        )?;
+        assert_eq!(count, 1);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn preparation_slots_keep_preview_staging_and_commands_independent() -> Result<()> {
         let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory =
@@ -8150,7 +8290,9 @@ async fn import_mistake_notes(
 
 async fn preview_mistake_notes(
     State(api): State<application::PreviewMistakeNotes>,
-    Json(input): Json<repertoire_notes::Preview>,
-) -> ViewResult {
-    api.read(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::StudyCardNotes;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(api.read(admission, input).await.into_response())
 }

@@ -61,9 +61,12 @@ pub(super) async fn inspect_priority_gap(
 
 pub(super) async fn refresh_priority_gaps(
     State(app): State<application::RefreshPriorityGaps>,
-    Json(input): Json<PriorityRefresh>,
-) -> ApiResult {
-    app.call(input.dataset).await
+    request: Request,
+) -> Result<Response, Response> {
+    let received = std::time::Instant::now();
+    let reader = crate::optional_read::Reader::CoverageGaps;
+    let (admission, input) = admitted_read_input::<PriorityRefresh>(request, reader, reader.deadline()).await?;
+    Ok(app.call(admission, input.dataset, received).await.into_response())
 }
 
 pub(super) async fn coverage_exclusions(
@@ -82,16 +85,22 @@ pub(super) async fn change_coverage_exclusion(
 
 pub(super) async fn start_coverage(
     State(app): State<application::StartCoverage>,
-    Json(scan): Json<crate::coverage::Scan>,
-) -> ApiResult {
-    app.call(scan).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = crate::coverage::ScanAdmission::reserve()
+        .map_err(|error| ApiError(error).into_response())?;
+    let scan = read_json_before(request, admission.receive_by().into()).await?;
+    Ok(app.call(admission, scan).await.into_response())
 }
 
 pub(super) async fn preview_gap_edit(
     State(app): State<application::PreviewGapEdit>,
-    Json(input): Json<crate::gap_edit::Preview>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = crate::gap_edit::ReadAdmission::preview()
+        .map_err(|error| ApiError(error).into_response())?;
+    let input = read_json_before(request, admission.receive_by().into()).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn replace_gap(
@@ -103,9 +112,12 @@ pub(super) async fn replace_gap(
 
 pub(super) async fn correct_gap(
     State(app): State<application::CorrectGap>,
-    Json(input): Json<crate::gap_edit::Correct>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = crate::gap_edit::ReadAdmission::correction()
+        .map_err(|error| ApiError(error).into_response())?;
+    let input = read_json_before(request, admission.receive_by().into()).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn save_gap(
@@ -190,62 +202,121 @@ pub(super) async fn analyze_threat(
     }
 }
 
+async fn similarity_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let reader = crate::optional_read::Reader::RepertoireSimilarity;
+    admitted_read_input(request, reader, reader.deadline()).await
+}
+
 pub(super) async fn browse_similar_moves(
-    axum::extract::State(app): axum::extract::State<application::BrowseSimilarMoves>,
-    axum::Json(request): axum::Json<crate::repertoire_similarity::BrowseRequest>,
-) -> crate::http_result::ViewResult {
-    app.call(request).await
+    State(app): State<application::BrowseSimilarMoves>,
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) = similarity_input(request).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn opening_position_reply(
     State(app): State<application::OpeningPositionReply>,
-    Json(input): Json<crate::repertoire_similarity::PositionReplyRequest>,
-) -> ViewResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) = similarity_input(request).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 use crate::repertoire_consistency;
 
+pub(super) async fn repertoire_review_disclosure(
+    State(app): State<application::RepertoireReviewDisclosure>,
+) -> ViewResult {
+    app.call().await
+}
+
+async fn read_json_before<T: serde::de::DeserializeOwned>(
+    request: Request,
+    deadline: tokio::time::Instant,
+) -> Result<T, Response> {
+    let parsed = tokio::time::timeout_at(deadline, Json::<T>::from_request(request, &())).await;
+    // A ready body can win the timeout poll even after suspension.
+    match parsed {
+        Ok(result) if tokio::time::Instant::now() < deadline => {
+            result.map(|Json(input)| input).map_err(IntoResponse::into_response)
+        }
+        _ => Err(ApiError(crate::optional_read::Unavailable.into()).into_response()),
+    }
+}
+
+async fn review_read_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    reader: crate::optional_read::Reader,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let deadline = std::time::Instant::now() + repertoire_consistency::READ_TIME;
+    admitted_read_input(request, reader, deadline).await
+}
+
+pub(super) async fn admitted_read_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    reader: crate::optional_read::Reader,
+    deadline: std::time::Instant,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let admission = crate::optional_read::Admission::new(reader, deadline)
+        .map_err(|error| ApiError(error).into_response())?;
+    Ok((admission, read_json_before(request, deadline.into()).await?))
+}
+
 pub(super) async fn repertoire_review_scan(
     State(app): State<application::RepertoireReviewScan>,
-    Json(request): Json<repertoire_consistency::ScanRequest>,
-) -> ViewResult {
-    app.call(request).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewScan).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_offers(
     State(app): State<application::RepertoireReviewOffers>,
-    Json(request): Json<repertoire_consistency::OffersRequest>,
-) -> ViewResult {
-    app.call(request).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewOffers).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_routes(
     State(app): State<application::RepertoireReviewRoutes>,
-    Json(address): Json<repertoire_consistency::Address>,
-) -> ViewResult {
-    app.call(address).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewRoutes).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_engine(
     State(app): State<application::RepertoireReviewEngine>,
-    Json(address): Json<repertoire_consistency::Address>,
-) -> ViewResult {
-    app.call(address).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = repertoire_consistency::ComparisonTurn::reserve()?;
+    let input = read_json_before(request, admission.deadline).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_reply_comparison(
     State(app): State<application::RepertoireReplyComparison>,
-    Json(input): Json<repertoire_consistency::CompareTargets>,
-) -> ViewResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = repertoire_consistency::ComparisonTurn::reserve()?;
+    let input = read_json_before(request, admission.deadline).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_preview(
     State(app): State<application::RepertoireReviewPreview>,
-    Json(edit): Json<repertoire_consistency::Edit>,
-) -> ViewResult {
-    app.call(edit).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewPreview).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_save(
@@ -264,16 +335,21 @@ pub(super) async fn create_variant(
 
 pub(super) async fn preview_variant(
     State(app): State<application::PreviewVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Preview>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = crate::optional_read::Reader::VariantPreview;
+    let (admission, input) = admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn compare_variant(
     State(app): State<application::CompareVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Compare>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let received = std::time::Instant::now();
+    let reader = crate::optional_read::Reader::VariantCompare;
+    let (admission, input) = admitted_read_input(request, reader, received + crate::optional_read::DEADLINE).await?;
+    Ok(app.call(admission, received, input).await.into_response())
 }
 
 pub(super) async fn save_variant(
@@ -401,3 +477,135 @@ pub(super) async fn opening_anchor(
 #[cfg(test)]
 #[path = "http_analysis_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+async fn send_test_request<S>(mut router: S, request: Request) -> anyhow::Result<Response>
+where S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible> {
+    Ok(router.call(request).await?)
+}
+
+#[cfg(test)]
+pub(super) async fn post_gap_preview(
+    app: &crate::App,
+    draft: &impl serde::Serialize,
+    replacements: &crate::opening_replacement::Choices,
+) -> anyhow::Result<serde_json::Value> {
+    use axum::{body::{Body, to_bytes}, http::header};
+    let directory = tempfile::tempdir()?;
+    let mut input = serde_json::to_value(draft)?;
+    if !replacements.is_empty() {
+        input["replacements"] = serde_json::to_value(replacements)?;
+    }
+    let request = Request::post("/api/coverage/preview")
+        .header(header::HOST, "127.0.0.1:0")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&input)?))?;
+    let reply = send_test_request(crate::router(directory.path(), 0, app.clone()), request).await?;
+    let status = reply.status();
+    let bytes = to_bytes(reply.into_body(), crate::optional_read::MAX_JSON).await?;
+    assert_eq!(status, axum::http::StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()> {
+    use crate::optional_read::Reader;
+    use axum::{body::Body, http::{StatusCode, header}};
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("ingress.sqlite");
+    let db = crate::db::Database::init(&database)?;
+    let line = crate::catalog::OpeningInput {
+        name: "Sicilian".into(), color: "white".into(), start_at: 0,
+        route: crate::chess::Route { fen: String::new(), moves: vec!["e2e4".into(), "c7c5".into(), "g1f3".into()] },
+    };
+    let repertoire = crate::catalog::save_opening(&db, &line, None)?;
+    let fen = crate::chess::fen(&crate::chess::board_at(&line.route, 0)?);
+    let command = serde_json::json!({
+        "dataset": crate::db::dataset(&db)?, "repertoire": repertoire, "color": "white",
+        "request": "abcd".repeat(8), "notes": [{"fen":fen,"movement":"a2a3","expected":0,
+            "note":{"text":"Try e4","shapes":[]}}]
+    });
+    let writer = crate::writer::Writer::start(db, None)?;
+    let app = std::sync::Arc::new(crate::Runtime::new(database, writer.clone(), None));
+    let router = crate::router(root.path(), 0, app);
+    let post = |path: &str, body| send_test_request(router.clone(), Request::post(format!("/api/{path}"))
+        .header(header::HOST, "127.0.0.1:0")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body).unwrap());
+    let incomplete = || Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    // Preview must never occupy the durable import's receive permit.
+    let note_path = "openings/mistake-notes";
+    let mut preview = Box::pin(post("openings/mistake-notes/preview", incomplete()));
+    assert!(preview.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+    let mut receipt = None;
+    for _ in 0..2 {
+        let response = post(note_path, Body::from(command.to_string())).await?;
+        assert_eq!(response.status(), StatusCode::OK, "held preview denied import or replay");
+        let reply: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(reply["saved"], 1);
+        assert_eq!(reply["request"], command["request"]);
+        assert_eq!(receipt.get_or_insert(reply.clone()), &reply);
+    }
+    drop(preview);
+    let mut upload = Box::pin(post(note_path, incomplete()));
+    assert!(upload.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+    assert_eq!(post(note_path, Body::from("{")).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let mut input = command.clone();
+    input.as_object_mut().unwrap().remove("request");
+    input["notes"] = serde_json::json!([{"fen":fen,"movement":"a2a3"}]);
+    let response = post("openings/mistake-notes/preview", Body::from(input.to_string())).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(reply["notes"][0]["revision"], 1);
+    assert_eq!(reply["notes"][0]["note"]["text"], "Try e4");
+    drop(upload);
+    let mut unreserved = Vec::new();
+    for (path, reader) in [
+        ("openings/mistake-notes/preview", Reader::StudyCardNotes),
+        ("spar/report", Reader::SparReport), ("spar/evidence", Reader::SparReport),
+        ("spar/review", Reader::SparReport), ("openings/misses/preview", Reader::OpeningMissPreview),
+        ("openings/patterns", Reader::OpeningPatterns), ("coverage/priority", Reader::CoverageGaps),
+    ] {
+        let mut pending = Box::pin(post(path, incomplete()));
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        let slot = reader.slot();
+        if slot.available_permits() != 0 {
+            unreserved.push(path);
+            continue;
+        }
+        let busy = tokio::time::timeout(std::time::Duration::from_millis(100), post(path, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        drop(pending);
+        assert_eq!(slot.available_permits(), 1);
+        let expired = tokio::time::timeout(std::time::Duration::from_secs(2), post(path, incomplete())).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(slot.available_permits(), 1);
+        assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(slot.available_permits(), 1);
+    }
+    // Exercise the HTTP adapter, including routes that have no SQLite
+    // Reader. A malformed second body must be refused before extraction.
+    for path in [
+        "openings/edit/preview", "coverage/variants/preview", "coverage/variants/compare",
+        "coverage/preview", "coverage/correct", "coverage",
+    ] {
+        let mut pending = Box::pin(post(path, incomplete()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending(), "{path}");
+        let busy = tokio::time::timeout(std::time::Duration::from_millis(100), post(path, Body::from("{"))).await??;
+        if busy.status() != StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(busy.status(), StatusCode::BAD_REQUEST, "{path}");
+            unreserved.push(path);
+            continue;
+        }
+        drop(pending);
+        assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST, "{path}");
+        let expired = tokio::time::timeout(std::time::Duration::from_millis(2300), post(path, incomplete())).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    writer.close();
+    assert!(unreserved.is_empty(), "held body outside admission: {unreserved:?}");
+    Ok(())
+}

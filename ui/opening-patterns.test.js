@@ -89,13 +89,16 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     await act(async () => { root.render(createElement(OpeningPatterns, {onDraft: value => { draft = value; }})); });
     assert.match(document.querySelector("main").textContent, /Games · 7 games evaluated/);
     assert.match(document.querySelector("main").textContent, /Study · 2 graded plays evaluated/);
-    const results = document.querySelector('table[aria-label="Opening pattern results"]');
+    let results = document.querySelector('table[aria-label="Opening pattern results"]');
     assert.deepEqual([...results.querySelectorAll("thead th")].map(cell => cell.textContent), ["Pattern", "Games", "Study", "Last seen"]);
     assert.equal(exampleReads, 0);
-    assert.equal(admissions, 1);
+    assert.equal(admissions, 0, "reading a report may not start a job");
     basis = "tomorrow";
     await act(async () => { t.mock.timers.tick(2500); });
-    assert.equal(admissions, 2, "a ready scope still gives the worker a bounded reclamation turn at rollover");
+    assert.equal(admissions, 0, "day rollover is only a read");
+    await act(async () => document.querySelector(".prepare-patterns").click());
+    await act(async () => { t.mock.timers.tick(2500); });
+    assert.equal(admissions, 1, "only an explicit preparation may admit work");
     await act(async () => { results.querySelector('th[scope="row"] button').click(); });
     assert.equal(exampleReads, 1);
     const detail = results.querySelector('table[aria-label="Pattern move counts"]')?.closest("td");
@@ -120,6 +123,9 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
       document.dispatchEvent(new window.Event("visibilitychange"));
     });
     assert.equal(gameReads.length, 1, "returning does not automatically open the editor");
+    assert.equal(offered.isConnected, false, "return cannot reuse earlier protected examples");
+    results = document.querySelector('table[aria-label="Opening pattern results"]');
+    offered = [...results.querySelectorAll("button")].find(button => button.textContent.trim() === "Add line");
     assert.equal(offered.disabled, false);
     await act(async () => { offered.click(); });
     assert.equal(gameReads[1].dataset, replay.dataset);
@@ -218,10 +224,8 @@ for (const switchBy of ["visibility", "stale report", "stale repertoire page", "
       assert.equal(replacementPeriod, switchBy === "visibility" ? "7" : "30");
       assert.ok(reportRequests.every(([dataset, repertoire]) => books[dataset].id === repertoire),
         JSON.stringify(reportRequests));
-      assert.deepEqual(reportRequests.slice(-2), [
-        [replacement, books[replacement].id, false],
-        [replacement, books[replacement].id, true],
-      ]);
+      assert.deepEqual(reportRequests.at(-1), [replacement, books[replacement].id, false]);
+      assert.ok(reportRequests.every(([, , post]) => !post));
       const choices = [...document.querySelectorAll("select option")].map(option => option.textContent);
       assert.ok(choices.includes("Current repertoire · white"));
       assert.ok(!choices.includes("Previous repertoire · white"));
@@ -288,3 +292,64 @@ test("creating from empty Black patterns preserves the chosen color", async t =>
     assert.equal(color, "black");
   } finally { await cleanup(); }
 });
+
+for (const stage of ["fetch", "decode", "preparation"]) {
+  test(`Opening Patterns limits ${stage} across repeated period changes and remount`, async t => {
+    const { OpeningPatterns, document, window, root, cleanup } = await mountFixture();
+    t.after(cleanup);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const held = Promise.withResolvers();
+    const reads = [];
+    const preparations = [];
+    const page = count => ({ dataset: "d", basis: "current", rows: [],
+      games: { state: "ready", evaluated: count }, study: { state: "ready", evaluated: 0 } });
+    t.mock.method(globalThis, "fetch", async (path, options) => {
+      const { pathname, searchParams } = new URL(path, "http://tempo.test");
+      if (pathname === "/api/context") return Response.json({ dataset: "d" });
+      if (pathname === "/api/openings/repertoires") return Response.json([{ id: "b", color: "white", example_line: "Book" }]);
+      assert.equal(pathname, "/api/openings/patterns");
+      if (options.method === "POST") {
+        preparations.push(options.signal);
+        if (stage === "preparation" && preparations.length === 1) return held.promise;
+        return Response.json({});
+      }
+      reads.push({ days: searchParams.get("days"), signal: options.signal });
+      if (reads.length === 1 && stage === "fetch") return held.promise;
+      if (reads.length === 1 && stage === "decode") return { ok: true, json: () => held.promise };
+      return Response.json(page(9));
+    });
+    const render = key => act(async () => root.render(createElement(OpeningPatterns, { key })));
+    await render(1);
+    const choose = days => act(async () => {
+      const period = document.querySelector("select");
+      period.querySelector(`option[value="${days}"]`).selected = true;
+      period.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    if (stage === "preparation") {
+      await act(async () => document.querySelector(".prepare-patterns")?.click());
+      await act(async () => { t.mock.timers.tick(1000); });
+      await act(async () => { t.mock.timers.tick(2500); });
+      assert.equal(reads.length, 2, "a timed-out preparation cannot stall disclosure checks");
+    }
+    for (const days of [7, 30, 90, 30, 7]) await choose(days);
+    await render(2);
+    await choose(7);
+    const periods = () => reads.map(r => Number(r.days));
+    if (stage === "preparation") {
+      assert.deepEqual(periods(), [30, 30, 7, 30, 90, 30, 7, 30, 7], "preparation never gates report reads");
+      assert.equal(preparations[0].aborted, true);
+      assert.equal(preparations.length, 1);
+      await act(async () => held.resolve(Response.json({})));
+    } else {
+      assert.equal(reads[0].signal.aborted, true);
+      assert.deepEqual(periods(), [30]);
+      assert.equal(preparations.length, 0);
+      await act(async () => held.resolve(stage === "fetch" ? Response.json(page(1)) : page(1)));
+      assert.deepEqual(periods(), [30, 7]);
+    }
+    assert.equal(preparations.length, stage === "preparation" ? 1 : 0);
+    await act(async () => document.querySelector(".prepare-patterns").click());
+    assert.equal(preparations.length, stage === "preparation" ? 2 : 1);
+    assert.match(document.querySelector("main").textContent, /Games · 9 games evaluated/);
+  });
+}

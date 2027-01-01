@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { analysisRead, useAnalysisSource } from "./analysis_source.js";
+import { discardBody, fetchResponse, readSource, responseChunks } from "./view_lifetime.js";
+import { analysisRead, useAnalysisSource, useWorkspaceDisclosure } from "./analysis_source.js";
 import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
 const sourceLabels = {
@@ -18,27 +19,20 @@ function stockfish(reply) {
 }
 
 // One bounded delivery; each complete depth replaces the previous score set.
-async function streamStockfish(fen, signal, publish) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(91000)]);
+async function streamStockfish(fen, deadline, publish) {
   let latest = null;
-  let reader;
   try {
-    const response = await fetch("/api/openings/engine-moves", {
+    const response = await fetchResponse("/api/openings/engine-moves", {
       method: "POST", signal: deadline, headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
       body: JSON.stringify({ fen, move_analysis: true }),
     });
-    deadline.throwIfAborted();
-    if (!response.ok) throw new Error("Stockfish unavailable");
-    if (response.headers.get("content-type")?.split(";")[0].trim() !== "application/x-ndjson") {
+    if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim() !== "application/x-ndjson") {
+      await discardBody(response);
       return { kind: "unavailable" };
     }
-    reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "", bytes = 0, frameBytes = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      deadline.throwIfAborted();
-      if (done) break;
+    for await (const value of responseChunks(response, deadline)) {
       bytes += value.byteLength;
       if (bytes > 7 * (65536 + 1)) throw new Error("Oversized analysis");
       for (let start = 0; start < value.length;) {
@@ -61,9 +55,7 @@ async function streamStockfish(fen, signal, publish) {
       }
     }
   } catch (error) {
-    if (signal.aborted) throw error;
-  } finally {
-    if (reader) await reader.cancel().catch(() => {});
+    if (deadline.aborted) throw error;
   }
   return latest ? { ...latest, pending: false, incomplete: true } : { kind: "unavailable" };
 }
@@ -165,7 +157,7 @@ function SourceStatus({ source, state, onSettings }) {
 }
 
 export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged,
-  active = true, allRepertoires = false, allRatedMoves = false }) {
+  active = true, pauseEngine = false, allRepertoires = false, allRatedMoves = false }) {
   const fen = game.fen();
   const bookKey = book ? book.id + "/" + book.color : "";
   const routeKey = JSON.stringify([route.fen, route.moves]);
@@ -180,8 +172,10 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
-  const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish));
-  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), scopedReads && !similarChanged && Boolean(book), retryTransient(signal =>
+  const stock = useAnalysisSource(fen, playable, (signal, publish) =>
+    readSource("analysis/stockfish", signal, 91000, active => streamStockfish(fen, active, publish)), pauseEngine);
+  const disclosure = useWorkspaceDisclosure(scopedReads && !similarChanged && Boolean(book));
+  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires, disclosure]), disclosure !== null, retryTransient(signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
       ...(allRepertoires ? { all_repertoires: true } : {}),
@@ -192,7 +186,7 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     signal => checkDataset("lichess", analysisRead("openings/explorer",
       { dataset, fen, ...(allRatedMoves ? { all_moves: true } : {}) }, 5500, signal), signal));
   const masters = useAnalysisSource(fen, playable, async signal => ({
-    kind: "ready", ...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
+    kind: "ready", ...await readSource("analysis/masters", signal, 5000, active => mastersResults(fen, legal, active)),
   }));
   const unavailable = { value: { kind: "dataset_changed" } };
   const sources = { stockfish: stock, similar: similarChanged && active && book ? unavailable : matches,

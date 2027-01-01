@@ -468,13 +468,31 @@ async fn publish(
     result
 }
 
-pub async fn start(
+pub(crate) struct ScanAdmission {
+    permit: tokio::sync::SemaphorePermit<'static>,
+    received: Instant,
+}
+
+impl ScanAdmission {
+    pub(crate) fn reserve() -> Result<Self> {
+        let received = Instant::now();
+        let permit = SLOT.try_acquire().map_err(|_| ScanFailure::Busy)?;
+        Ok(Self { permit, received })
+    }
+
+    pub(crate) fn receive_by(&self) -> Instant {
+        self.received + Duration::from_millis(750)
+    }
+}
+
+pub(crate) async fn start(
     database: std::path::PathBuf,
     writer: crate::writer::Writer,
     shutdown: watch::Receiver<bool>,
+    admission: ScanAdmission,
     scan: Scan,
 ) -> ApiResult {
-    let id = prepare(database, writer, shutdown, scan).await?;
+    let id = prepare(database, writer, shutdown, admission, scan).await?;
     Ok(Json(json!({"id":id})))
 }
 
@@ -482,14 +500,13 @@ pub(super) async fn prepare(
     database: PathBuf,
     writer: crate::writer::Writer,
     shutdown: watch::Receiver<bool>,
+    admission: ScanAdmission,
     scan: Scan,
 ) -> Result<String, ApiError> {
-    let permit = SLOT
-        .try_acquire()
-        .map_err(|_| ApiError(ScanFailure::Busy.into()))?;
+    let ScanAdmission { permit, received } = admission;
     let (owner, caller) = watch::channel(());
     let life = Lifetime {
-        deadline: Instant::now() + BUDGET,
+        deadline: received + BUDGET,
         caller,
         shutdown,
     };

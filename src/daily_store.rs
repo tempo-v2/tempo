@@ -3231,6 +3231,7 @@ fn interrupted(error: &anyhow::Error) -> bool {
 
 fn finish_stopping_lane(lane: Lane, error: anyhow::Error) -> Result<()> {
     if interrupted(&error)
+        || error.is::<db::ReadStopped>()
         || error.is::<crate::writer::Unavailable>()
         || error.is::<OpeningProjectionExpired>()
         || error.is::<Preparing>()

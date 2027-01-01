@@ -2,7 +2,7 @@
 use crate::{
     chess,
     full_line::InitialCard,
-    full_line_store, lichess_catalog, study::FullLineView,
+    full_line_store, lichess_catalog,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
@@ -16,7 +16,24 @@ pub struct Start {
     request: String,
     practice: bool,
 }
-pub fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
+
+impl Start {
+    pub(crate) fn dataset(&self) -> &str {
+        &self.dataset
+    }
+
+    pub(crate) fn request(&self) -> &str {
+        &self.request
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn start(db: &mut Connection, input: Start) -> Result<crate::study::FullLineView> {
+    let play = accept_start(db, input)?;
+    full_line_store::resume_tactics(db, play)
+}
+
+pub fn accept_start(db: &mut Connection, input: Start) -> Result<i64> {
     ensure!(
         input.request.len() == 36
             && input
@@ -29,17 +46,17 @@ pub fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         crate::study::Conflict::PackChanged);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
-    if let Some(view) = full_line_store::replay_start(
+    if let Some(play) = full_line_store::replay_start(
         &tx,
         &input.request,
         &input.puzzle,
         input.practice,
         &input.revision,
     )? {
-        return Ok(view);
+        return Ok(play);
     }
     let version = lichess_catalog::member_version(&tx, &input.puzzle, &input.revision)?;
-    let view = full_line_store::start_published(
+    let play = full_line_store::start_published(
         &tx,
         &input.request,
         &input.puzzle,
@@ -48,7 +65,7 @@ pub fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         &input.revision,
     )?;
     tx.commit()?;
-    Ok(view)
+    Ok(play)
 }
 
 pub fn first_card(puzzle: &str) -> InitialCard {

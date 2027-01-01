@@ -43,7 +43,7 @@ function pendingSave(key, dataset) {
 }
 
 // The parent mounts each editor with a stable address. No note opens or reads on its own.
-export function PositionNote({ address, onClose, onOpenGame }) {
+export function PositionNote({ address, onClose, onOpenGame, concealed = false }) {
   const { dataset } = address;
   const dialog = useRef(null);
   const mounted = useRef(false);
@@ -101,7 +101,7 @@ export function PositionNote({ address, onClose, onOpenGame }) {
 
   async function save(event) {
     event.preventDefault();
-    if (!note || conflict || tooLong || inFlight.current || (!saved && draft === note.text)) return;
+    if (concealed || !note || conflict || tooLong || inFlight.current || (!saved && draft === note.text)) return;
     inFlight.current = true;
     setSaving(true);
     setError(null);
@@ -148,6 +148,7 @@ export function PositionNote({ address, onClose, onOpenGame }) {
   return <dialog ref={dialog} aria-label="Position note" className="position-note"
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <h2>Position note</h2>
+    {concealed ? <p role="status">Checking note access…</p> : <>
     {loading && <p role="status">Loading note…</p>}
     {error && <p role="alert">{error.status === 404 ? "This tactic has no archived game position." :
       conflict ? "The note has changed. Load the latest version to keep editing your draft." : error.message}</p>}
@@ -166,9 +167,10 @@ export function PositionNote({ address, onClose, onOpenGame }) {
       </div>
     </form>}
     {!note && error && error.status !== 404 && <button type="button" onClick={() => setLoadCount(count => count + 1)}>Retry</button>}
+    </>}
     <div className="controls">
       <button type="button" onClick={onClose}>Close</button>
-      {note && onOpenGame && <button type="button" disabled={loading || saving || Boolean(saved) || draft !== note.text}
+      {!concealed && note && onOpenGame && <button type="button" disabled={loading || saving || Boolean(saved) || draft !== note.text}
         onClick={() => onOpenGame(note.game, note.ply, dataset)}>Open in Games</button>}
     </div>
   </dialog>;

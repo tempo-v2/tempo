@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const READ_TIME: Duration = Duration::from_secs(2);
+pub(crate) const READ_TIME: Duration = Duration::from_secs(2);
 const READ_STEPS: u32 = 8_000_000;
 const ANALYSIS_TIME: Duration = Duration::from_secs(9);
 const IMPROVEMENT_CP: i64 = 50;
@@ -142,17 +142,38 @@ struct ScanPage {
 
 #[derive(Serialize)]
 struct Scan {
+    disclosure_basis: String,
     positions: usize,
     matches: usize,
     pairs: Vec<Pair>,
     next: Option<ScanPage>,
 }
 
-pub async fn scan(database: PathBuf, request: ScanRequest) -> ViewResult {
-    let bytes = optional_read::project_before(
-        optional_read::Reader::RepertoireReviewScan,
+/// Reauthorize every visible row without repeating the authored pair search.
+pub async fn disclosure(database: PathBuf) -> ViewResult {
+    let bytes = optional_read::read_until(
+        optional_read::Reader::RepertoireReviewDisclosure,
         database,
-        Instant::now() + READ_TIME,
+        |db, _| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            Ok(json!({
+                "dataset": db::dataset(&tx)?,
+                "disclosure_basis": crate::opening_disclosure::basis(&withheld),
+                // Older parked drafts lack the issued address needed to
+                // check for overlap. Authorize them only without a blind line.
+                "legacy_drafts_allowed": withheld.is_empty(),
+            }))
+        },
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+pub async fn scan(database: PathBuf, admission: optional_read::Admission, request: ScanRequest) -> ViewResult {
+    let bytes = admission.project(
+        database,
         READ_STEPS,
         move |db, stopped| scan_repertoire(db, request, stopped),
         optional_read::encode,
@@ -192,11 +213,9 @@ struct Offers {
     cross_pairs: Vec<CrossPractice>,
 }
 
-pub async fn offers(database: PathBuf, request: OffersRequest) -> ViewResult {
-    let bytes = optional_read::project_before(
-        optional_read::Reader::RepertoireReviewOffers,
+pub async fn offers(database: PathBuf, admission: optional_read::Admission, request: OffersRequest) -> ViewResult {
+    let bytes = admission.project(
         database,
-        Instant::now() + READ_TIME,
         READ_STEPS,
         move |db, stopped| practice_offers(db, request, stopped),
         optional_read::encode,
@@ -283,6 +302,7 @@ fn scan_authored(
         });
     }
     Ok(Scan {
+        disclosure_basis: crate::opening_disclosure::basis(withheld),
         positions: result.positions,
         matches: result.matches,
         pairs,
@@ -470,11 +490,9 @@ struct Routes {
     targets: [catalog::OpeningReplyTarget; 2],
 }
 
-pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
-    let bytes = optional_read::project_before(
-        optional_read::Reader::RepertoireReviewRoutes,
+pub async fn routes(database: PathBuf, admission: optional_read::Admission, address: Address) -> ViewResult {
+    let bytes = admission.project(
         database,
-        Instant::now() + READ_TIME,
         READ_STEPS,
         move |db, stopped| {
             let tx = db.transaction()?;
@@ -706,20 +724,38 @@ impl CompareTargets {
     }
 }
 
+// Both comparison entry points consume one shared turn. Its clock includes
+// the request body, both disclosure reads, and both engine searches.
+pub(crate) struct ComparisonTurn {
+    slot: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
+    pub(crate) deadline: tokio::time::Instant,
+}
+
+impl ComparisonTurn {
+    pub(crate) fn reserve() -> Result<Self, axum::response::Response> {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let deadline = tokio::time::Instant::now() + ANALYSIS_TIME;
+        let permit = SLOT.try_acquire().map_err(|_| Json(Evidence::Busy).into_response())?;
+        Ok(Self { slot: std::sync::Arc::new(permit), deadline })
+    }
+}
+
 pub async fn analyze(
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
+    turn: ComparisonTurn,
     address: Address,
 ) -> ViewResult {
-    compare_addressed(database, engine, move |db| load_pair(db, &address)).await
+    compare_addressed(database, engine, turn, move |db| load_pair(db, &address)).await
 }
 
 pub(crate) async fn compare_published(
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
+    turn: ComparisonTurn,
     input: CompareTargets,
 ) -> ViewResult {
-    compare_addressed(database, engine, move |db| {
+    compare_addressed(database, engine, turn, move |db| {
         input.resolve(db, &crate::study_disclosure::withheld_opening_positions(db)?)
     }).await
 }
@@ -727,46 +763,48 @@ pub(crate) async fn compare_published(
 async fn compare_addressed(
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
+    turn: ComparisonTurn,
     load: impl Fn(&Connection) -> Result<[catalog::AuthoredReplyPosition; 2]> + Send + Sync + 'static,
 ) -> ViewResult {
-    static SLOT: Semaphore = Semaphore::const_new(1);
-    let deadline = tokio::time::Instant::now() + ANALYSIS_TIME;
-    let Ok(_slot) = SLOT.try_acquire() else {
-        return Ok(Json(Evidence::Busy).into_response());
-    };
     let load = std::sync::Arc::new(load);
     let initial = load.clone();
-    let replies = read_for_analysis(database.clone(), deadline, move |db, _| {
+    let replies = read_for_analysis(database.clone(), &turn, move |db, _| {
         let tx = db.transaction()?;
         initial(&tx)
     }).await.map_err(ApiError)?;
     let mut disclosed_positions = Vec::new();
-    let evidence = compare_pair(engine.as_ref(), replies, deadline, &mut disclosed_positions)
+    let evidence = compare_pair(engine.as_ref(), replies, turn.deadline, &mut disclosed_positions)
         .await
         .map_err(ApiError)?;
     if !matches!(evidence, Evidence::Compared { .. }) { disclosed_positions.clear(); }
-    read_for_analysis(database, deadline, move |db, _| {
+    read_for_analysis(database, &turn, move |db, _| {
         let tx = db.transaction()?;
         load(&tx)?;
         check_positions(&disclosed_positions, &crate::study_disclosure::withheld_opening_positions(&tx)?)
     }).await.map_err(ApiError)?;
-    Ok(Json(evidence).into_response())
+    let response = Json(evidence).into_response();
+    if tokio::time::Instant::now() >= turn.deadline {
+        return Err(ApiError(optional_read::Unavailable.into()));
+    }
+    Ok(response)
 }
 
 async fn read_for_analysis<T: Send + 'static>(
     database: PathBuf,
-    deadline: tokio::time::Instant,
+    turn: &ComparisonTurn,
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    // A cancelled HTTP delivery must not free this turn during physical SQLite work.
+    let slot = turn.slot.clone();
     optional_read::project_before(
         optional_read::Reader::RepertoireReviewPair,
         database,
-        deadline
+        turn.deadline
             .into_std()
             .min(Instant::now() + optional_read::DEADLINE),
         optional_read::VM_BUDGET,
         work,
-        |value, _, _| Ok(value),
+        move |value, _, _| { drop(slot); Ok(value) },
     )
     .await
 }
@@ -886,11 +924,11 @@ impl Edit {
     }
 }
 
-pub async fn preview(database: PathBuf, edit: Edit) -> ViewResult {
+pub async fn preview(database: PathBuf, admission: optional_read::Admission, edit: Edit) -> ViewResult {
     let command = edit.identity().map_err(ApiError)?;
-    let bytes = optional_read::project_before(
-        optional_read::Reader::RepertoireReviewPreview, database,
-        Instant::now() + READ_TIME, READ_STEPS,
+    let bytes = admission.project(
+        database,
+        READ_STEPS,
         move |db, stopped| {
             let tx = db.transaction()?;
             let (replacement, _) = edit.prepare(&tx, stopped)?;

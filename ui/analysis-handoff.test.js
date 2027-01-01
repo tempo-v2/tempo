@@ -25,7 +25,7 @@ async function mount(t, entry, transform = text => text) {
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "", display: "block" }),
     ResizeObserver: class { observe() {} disconnect() {} }, localStorage,
-    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } };
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) } };
   const before = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   new Function("require", "module", "exports", transform(bundle.text))(createRequire(import.meta.url), module, module.exports);
@@ -54,6 +54,7 @@ async function mount(t, entry, transform = text => text) {
     await act(async () => { textarea.value = text; textarea.dispatchEvent(new window.Event("input", { bubbles: true })); });
   };
   return { document, window, storage, until, button, click, paste,
+    clear: () => act(async () => root.render(null)),
     render: (name, props = {}) => act(async () => root.render(createElement(module.exports[name], props))),
     visibility: value => act(async () => { hidden = value; document.dispatchEvent(new window.Event("visibilitychange")); }) };
 }
@@ -124,7 +125,8 @@ test("Repertoire consistency opens a fresh addressed editor for the selected pos
     calls.push({ path, body });
     if (path === "/api/context") return reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
-    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 2, matches: 1, pairs: [pair] });
     if (path === "/api/openings/consistency/routes") return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
     if (path === "/api/openings/consistency/reply") assert.fail("A standalone comparison must use its exact pair address");
     if (path === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "b8c6"] }, variations: [{ fen: otherFen, moves: ["g1f3", "d7d6"] }] });
@@ -219,7 +221,9 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
     calls.push({ path, body });
     if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
-    if (path === "/api/openings/consistency/scan") return reply({ positions: 4, matches: 2, pairs: [pair, secondPair] });
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 4, matches: 2, pairs: [pair, secondPair] });
+    if (path === "/api/openings/consistency/preview") return reply({ edit: body, impact: [] });
     if (path === "/api/openings/consistency/routes") {
       if (returning) return new Promise(resolve => { verification = resolve; });
       initialRoutes++;
@@ -264,6 +268,10 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
   assert.equal(calls.slice(before).filter(call => /engine-moves|consistency\/engine/.test(call.path)).length, 0);
   assert.equal(calls.filter(call => call.path === "/api/openings/consistency/scan").length, 1);
   assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/routes").at(-1).body, address);
+  if (outcome === "authorized") {
+    assert.ok(screen.button("Keep both replies"), "the authorized pair remains actionable while routes load");
+    assert.ok(screen.button("Preview Bc4 in both"));
+  }
   const failure = outcome === "withheld" ? "repertoire_reply_withheld" : "unavailable";
   await act(async () => verification(outcome === "authorized" ? reply(routes) : Response.json({ code: failure, message: failure }, { status: 409 })));
   if (outcome === "authorized") {
@@ -272,11 +280,23 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
     await screen.click("Import PGN branches");
     assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
     assert.match(screen.document.body.textContent, /Saved reply Nf3/);
-    assert.doesNotMatch(screen.document.body.textContent, /Qh5/);
+    assert.ok(screen.button("Qh5 and Nf3"));
   } else {
     await screen.until(() => screen.button("Retry saved pair"), "explicit retry");
-    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    assert.ok(screen.button("Qh5 and Nf3"));
+    assert.doesNotMatch(screen.document.body.textContent, /Saved reply|1\. e4/);
     assert.equal(screen.document.querySelector("textarea"), null);
+    assert.ok(screen.button("Keep both replies"));
+    assert.ok(screen.button("Preview Nf3 in both"));
+    await screen.click("Preview Bc4 in both");
+    assert.deepEqual(calls.findLast(call => call.path.endsWith("/preview")).body, { address, keep: 0 });
+    assert.ok(screen.button("Confirm and save"));
+    assert.equal(calls.slice(before).filter(call => call.path.endsWith("/routes")).length, 1);
+    assert.equal(calls.slice(before).filter(call => call.path.endsWith("/disclosure")).length, outcome === "withheld" ? 2 : 1);
+    await screen.click("Cancel preview");
+    await screen.click("Keep both replies");
+    assert.equal(screen.button("Bc4 and Nf3"), undefined);
+    assert.equal(screen.button("Qh5 and Nf3").getAttribute("aria-pressed"), "true");
   }
   assert.equal(calls.slice(before).filter(call => /stockfish|consistency\/engine/.test(call.path)).length, 0);
 });
@@ -478,7 +498,8 @@ test("Repertoire consistency refuses authoring when the displayed pair revision 
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/context") return reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
-    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 2, matches: 1, pairs: [pair] });
     if (path === "/api/openings/consistency/routes") {
       assert.deepEqual(JSON.parse(request.body), address);
       if (++routes === 1) return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
@@ -503,6 +524,7 @@ test("Repertoire consistency refuses authoring when the displayed pair revision 
   await screen.until(() => screen.button("Retry saved pair"), "stale pair refusal");
   assert.equal(screen.document.querySelector("textarea"), null);
   assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3/);
+  assert.equal(screen.button("Keep both replies"), undefined);
   assert.ok(routes >= 2);
 });
 
@@ -529,7 +551,8 @@ for (const failure of ["context", "pair"]) test(`Standalone consistency editor r
       return reply({ dataset: "profile" });
     }
     if (url.pathname === "/api/openings/repertoires") return reply([other]);
-    if (url.pathname === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (url.pathname === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (url.pathname === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 2, matches: 1, pairs: [pair] });
     if (url.pathname === "/api/openings/consistency/routes") {
       assert.deepEqual(body, address);
       if (returning && failure === "pair" && failureRemaining) { failureRemaining = false; return Response.json({ error: "Pair check unavailable" }, { status: 503 }); }
@@ -603,6 +626,7 @@ for (const covered of [false, true]) test(`Browse hands off all imported leaves 
   await screen.click("1. e4");
   await screen.until(() => screen.button("Add branches to repertoire") && !screen.button("Add branches to repertoire").disabled, "authorized source at rewound cursor");
   await screen.click("Add branches to repertoire");
+  assert.equal(handoff.analysisRef, null, "fresh Browse authoring is independent of Study");
   assert.deepEqual(handoff.moves, main);
   assert.deepEqual(handoff.variations, [sibling]);
   assert.equal(handoff.start_at, 1);
@@ -716,11 +740,27 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   const board = new Chess();
   board.move("e4");
   const route = { fen: board.fen(), moves: ["c7c5"] };
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const channel of [...channels]) channel.onmessage(); });
+  let basis = "open", poll, parked;
+  const arm = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 5000 && callback.name === "poll") { poll = callback; return; }
+    return arm(callback, delay, ...args);
+  });
   const calls = [];
   t.mock.method(globalThis, "fetch", async path => {
     const { pathname } = new URL(path, "https://tempo.test");
     calls.push(pathname);
-    if (pathname === "/api/study/card-analysis") return reply({
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset: "issued", disclosure_basis: basis });
+    if (pathname === "/api/study/card-analysis") return reply(basis === "blind" ? { dataset: "issued", withheld: true } : {
       dataset: "issued", boards: [{ route, color: "black", ply: 0 }],
     });
     if (pathname === "/api/context") return reply({ dataset: changed ? "other" : "issued" });
@@ -735,12 +775,46 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
     sounds, close() {}, onAuthor: author,
   });
   await screen.click("Add analysis line to repertoire");
-  await screen.render("Openings", { fromGame: draft, sounds });
+  const renderDraft = fromGame => screen.render("Openings", { fromGame, sounds,
+    onContinuationDraft: line => { parked = JSON.parse(JSON.stringify(line)); } });
+  await renderDraft(draft);
+  if (!changed) {
+    const concealed = () => {
+      assert.doesNotMatch(screen.document.body.textContent, /c5|New line from Study/);
+      assert.ok(!screen.button("Save opening"));
+    };
+    assert.match(screen.document.body.textContent, /c5/);
+    const name = () => screen.button("Save opening").closest("form").querySelector("input");
+    await act(async () => {
+      name().value = "My Sicilian";
+      name().dispatchEvent(new screen.window.Event("input", { bubbles: true }));
+    });
+    basis = "blind";
+    await hint();
+    concealed();
+    await screen.visibility(true);
+    concealed();
+    await screen.visibility(false);
+    concealed();
+    basis = "settled";
+    await act(async () => poll());
+    assert.match(screen.document.body.textContent, /c5/);
+    assert.equal(name().value, "My Sicilian");
+    assert.deepEqual(parked.analysisRef, { dataset: "issued", kind: "tactic", id: 11 });
+    await screen.clear();
+    basis = "blind";
+    await renderDraft(parked);
+    concealed();
+    basis = "settled";
+    await hint();
+    assert.match(screen.document.body.textContent, /c5/);
+    assert.equal(name().value, "My Sicilian");
+  }
   if (changed) assert.match(screen.document.body.textContent, /belongs to another Tempo profile/);
   assert.match(screen.document.body.textContent, /You’ll practise Black’s moves/);
   assert.match(screen.document.body.textContent, /New line from Study/);
   assert.deepEqual(draft, { ...route, start_at: 0, variations: [], dataset: "issued",
-    color: "black", source: "study", continuationId: "draft" });
+    color: "black", source: "study", analysisRef: { dataset: "issued", kind: "tactic", id: 11 }, continuationId: "draft" });
   const select = screen.button("Save opening").closest("form").querySelector("select");
   assert.equal(select.disabled, changed);
   assert.equal(calls.includes("/api/openings/repertoires"), !changed);
@@ -751,4 +825,525 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   });
   assert.equal(screen.button("Save opening").disabled, changed);
   assert.equal(calls.includes("/api/openings"), false);
+});
+
+async function libraryScreen(t) {
+  const screen = await mount(t, `
+    export { CardAnalysis } from "./src/card_analysis.jsx";
+    import React from "react";
+    import { Openings } from "./src/library.jsx";
+    import { Notifications } from "./src/notifications.jsx";
+    export const Library = props => React.createElement(Notifications, null, React.createElement(Openings, props));
+  `);
+  const dataset = "issued";
+  const sounds = { play() {}, cancel() {} };
+  const draft = { dataset, continuationId: "draft", source: "browser",
+    fen, moves: ["g1f3"], color: "white", start_at: 0, destination: "new" };
+  return { screen, dataset, sounds, draft };
+}
+
+for (const observer of [true, false]) for (const decode of [false, true]) {
+  test(`Library remount holds ${observer ? "workspace disclosure" : "issued detail"} through ${decode ? "decode" : "fetch"}`, async t => {
+    const { screen, dataset, sounds, draft } = await libraryScreen(t);
+    const ref = { dataset, kind: "opening", id: 15, revision: 2 };
+    const proof = { dataset, disclosure_basis: "open", legacy_drafts_allowed: true };
+    const detail = { dataset, boards: [{ route: { fen, moves: draft.moves }, color: "white", ply: 0 }] };
+    const held = Promise.withResolvers();
+    let deadline;
+    const arm = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+      if (delay === 1000) deadline = callback;
+      return arm(callback, delay, ...args);
+    });
+    let expire;
+    const signals = [];
+    let other = 0;
+    t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+      const { pathname, searchParams } = new URL(path, "https://tempo.test");
+      if (pathname === "/api/context") return reply({ dataset });
+      if (pathname === "/api/openings/repertoires") return reply([]);
+      if (pathname === "/api/openings/consistency/disclosure") {
+        if (!observer) return reply(proof);
+      } else if (pathname === "/api/study/card-analysis") {
+        if (searchParams.get("revision") !== "2") {
+          other++;
+          return reply({ dataset, withheld: true });
+        }
+      } else return reply({ status: "unavailable" });
+      signals.push(signal);
+      if (signals.length === 1) {
+        expire = deadline;
+        return decode ? { ok: true, json: () => held.promise } : held.promise;
+      }
+      if (signals.length === 2) return reply(observer ? { ...proof, legacy_drafts_allowed: false } : { dataset, withheld: true });
+      return reply(observer ? proof : detail);
+    });
+    const open = () => screen.render("Library", { sounds, fromGame: observer ? draft : { ...draft, analysisRef: ref } });
+    await open();
+    assert.equal(signals.length, 1);
+    if (decode) {
+      await act(async () => expire());
+      assert.equal(signals[0].reason.name, "TimeoutError");
+    }
+    await screen.clear();
+    assert.ok(signals[0].aborted);
+    if (!observer) {
+      const analyze = ref => screen.render("CardAnalysis", { opened: { ref }, sounds, close() {} });
+      await analyze({ ...ref, revision: 3 });
+      assert.equal(other, 1, "an unrelated revision can load immediately");
+      await analyze(ref);
+      assert.equal(signals.length, 1, "Study and Library share the same issued address");
+      await screen.clear();
+    }
+    for (let i = 0; i < 5; i++) {
+      await open();
+      await screen.clear();
+    }
+    await open();
+    assert.equal(signals.length, 1);
+    const stale = observer ? proof : detail;
+    await act(async () => held.resolve(decode ? stale : reply(stale)));
+    assert.equal(signals.length, 2, "one fresh read after settlement");
+    assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+    await screen.clear();
+    await open();
+    assert.equal(signals.length, 3);
+    assert.match(screen.document.body.textContent, /Nf3/);
+  });
+}
+
+test("Library rechecks a parked editor and its issued source before showing saved branches", async t => {
+  const { screen, dataset, sounds, draft } = await libraryScreen(t);
+  const analysisRef = { dataset, kind: "opening", id: 15, revision: 2 };
+  const savedRef = { dataset, kind: "edit", card: "saved", version: "v3", id: "line", revision: 3 };
+  const saveRequest = { dataset, request: "pending", name: "Nf3", color: draft.color, route: { fen, moves: draft.moves },
+    start_at: 0, destination: { kind: "new" } };
+  let revision = 4;
+  let withheld = false;
+  let writes = 0;
+  const addressed = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    if (init.body) writes++;
+    const { pathname, searchParams } = new URL(path, "https://tempo.test");
+    if (pathname === "/api/context") return reply({ dataset });
+    if (pathname === "/api/openings/repertoires") return reply([]);
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis: "unrelated", legacy_drafts_allowed: false });
+    if (pathname === "/api/study/card-analysis") return reply({ dataset, withheld, boards: [{ route: { fen, moves: draft.moves } }] });
+    if (pathname === "/api/openings/edit") {
+      addressed.push(Object.fromEntries(searchParams));
+      return reply({ kind: "editable", dataset, id: savedRef.id, revision });
+    }
+    return reply({ status: "unavailable" });
+  });
+  const open = () => screen.render("Library", { sounds, fromGame: { ...draft, savedRef, analysisRef, saveRequest } });
+  await open();
+  assert.deepEqual(addressed, [{ dataset, card: "saved", version: "v3" }]);
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.ok(screen.button("Retry save"));
+  await screen.clear();
+  revision = 3;
+  withheld = true;
+  await open();
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.ok(screen.button("Retry save"));
+  withheld = false;
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.match(screen.document.body.textContent, /Nf3/);
+  assert.equal(writes, 0);
+});
+
+test("Library protects addressed opening handoffs and legacy Study saves without gating ordinary authoring", async t => {
+  const { screen, dataset, sounds, draft } = await libraryScreen(t);
+  let unrestricted = false;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname, searchParams } = new URL(path, "https://tempo.test");
+    calls.push(pathname);
+    if (pathname === "/api/context") return reply({ dataset });
+    if (pathname === "/api/openings/repertoires") return reply([]);
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset,
+      disclosure_basis: unrestricted ? "open" : "blind", legacy_drafts_allowed: unrestricted });
+    if (pathname === "/api/study/card-analysis") {
+      calls.push(Object.fromEntries(searchParams));
+      return reply({ dataset, withheld: true });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Library", { sounds, fromGame: { ...draft, analysisRef: { dataset, kind: "opening", id: 15, revision: 2 } } });
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.deepEqual(calls.find(value => typeof value === "object"), { dataset, kind: "opening", id: "15", revision: "2" });
+  await screen.clear();
+  const saveRequest = { dataset, request: "pending", name: "Nf3", color: draft.color, route: { fen, moves: draft.moves },
+    start_at: 0, destination: { kind: "new" } };
+  await screen.render("Library", { sounds, fromGame: { ...draft, source: "study", saveRequest } });
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.ok(screen.button("Retry save"));
+  assert.ok(!screen.button("Discard line draft"));
+  await screen.clear();
+  await screen.render("Library", { sounds, fromGame: draft });
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/, "predecessor Browser draft has no issued address");
+  unrestricted = true;
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.match(screen.document.body.textContent, /Nf3/);
+  await screen.clear();
+  unrestricted = false;
+  const before = calls.length;
+  await screen.render("Library", { sounds, fromGame: { ...draft, analysisRef: null } });
+  assert.match(screen.document.body.textContent, /Nf3/);
+  assert.equal(calls.filter(path => path === "/api/study/card-analysis").length, 1);
+  assert.equal(calls.slice(before).filter(path => path === "/api/openings/consistency/disclosure").length, 0);
+  assert.ok(!calls.includes("/api/openings"));
+});
+
+for (const practice of [false, true]) test(`Visible ${practice ? "graded practice" : "similar positions"} follows Study disclosure through missed and overlapping hints`, t => exerciseDisclosure(t, practice));
+for (const operation of ["routes","offers"]) {
+  for (const decode of [false,true]) {
+    test(`Consistency holds physical ${operation} ${decode ? "decode" : "fetch"}`,
+      t => exerciseDisclosure(t, false, operation, decode));
+  }
+}
+
+async function exerciseDisclosure(t, practice, operation, decode) {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const c of [...channels]) c.onmessage(); });
+  const dataset = "profile";
+  const address = { basis: { selection: { dataset, repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const start = { dataset, request: "exact", address };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4" }, { fen: otherFen, san: "Nf3" }] };
+  const unrelated = { ...pair, address: { ...address, positions: ["x", "y"] }, replies: [{ fen, san: "Qh5" }, pair.replies[1]] };
+  // A corrected miss waits for Continue. An all-correct pair advances on its own.
+  const graded = { dataset, contrast: { id: 1, practice: true, revision: 2, phase: "complete", passed: false, color: "white",
+    boards: [fen, otherFen].map((fen, i) => {
+      const answer = i ? "g1f3" : "f1c4";
+      return { fen, answer, played: i ? answer : "g1f3", correct: Boolean(i), corrected: !i };
+    }) } };
+  if (practice) screen.storage.set("tempo.contrast.start." + dataset, JSON.stringify(start));
+  const finish = Promise.withResolvers();
+  let finishSignal;
+  let blocked = false, delayed, starts = 0, reads = 0, scans = 0;
+  const basis = () => blocked ? "blocked" : "open";
+  const check = practice ? "/api/study/contrast/practice/view" : "/api/openings/consistency/disclosure";
+  const gate = Promise.withResolvers();
+  const held = [];
+  const value = operation === "routes" ? { lines: ["A","B"], targets: [leftTarget,rightTarget] }
+    : { available: [], cross_pairs: [] };
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    if (operation && path.endsWith("/" + operation)) {
+      held.push(options.signal);
+      if (held.length === 1) return decode ? { ok:true, json: () => gate.promise } : gate.promise;
+      return reply(value);
+    }
+    if (path === "/api/context") return reply({ dataset });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") {
+      scans++;
+      const pairs = blocked ? [unrelated] : [pair, unrelated];
+      return reply({ disclosure_basis: basis(), positions: 4, matches: pairs.length, pairs });
+    }
+    if (path === "/api/openings/consistency/routes") return reply({ lines: ["A", "B"], targets: [leftTarget, rightTarget] });
+    if (path === "/api/study/contrast/practice") { starts++; return reply(graded); }
+    if (path === "/api/study/contrast") {
+      finishSignal = options.signal;
+      return finish.promise;
+    }
+    if (path === check) {
+      reads++;
+      if (practice) assert.deepEqual(JSON.parse(options.body), start);
+      if (delayed) { delayed.signal = options.signal; return delayed.promise; }
+      if (!practice) return reply({ dataset, disclosure_basis: basis() });
+      return blocked ? Response.json({ code: "opening_answer_withheld", error: "Withheld" }, { status: 409 }) : reply(graded);
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  if (!practice) {
+    const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire");
+    await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+    await screen.click("Scan repertoire");
+  }
+  const exposed = () => /Bc4/.test(screen.document.body.textContent);
+  await screen.until(exposed, "initial answers");
+  if (operation) {
+    try {
+      assert.equal(held.length, 1);
+      for (let i = 0; i < 4; i++) {
+        await hint();
+        await screen.until(exposed, "same basis restores the page");
+      }
+      assert.equal(held[0].aborted, true);
+      assert.equal(held.length, 1, "obsolete physical " + operation + " must retain its slot");
+      await act(async () => gate.resolve(decode ? value : reply(value)));
+      await screen.until(() => held.length === 2, "one fresh read after settlement");
+      assert.equal(held.length, 2);
+      assert.ok(exposed());
+      await screen.clear();
+      assert.equal(channels.size, 0);
+    } finally { gate.resolve(decode ? value : reply(value)); }
+    return;
+  }
+  delayed = Promise.withResolvers();
+  await hint();
+  assert.equal(exposed(), false, "hint immediately hides old answers");
+  const old = delayed;
+  delayed = null;
+  blocked = true;
+  await hint();
+  assert.ok(old.signal.aborted);
+  await act(async () => old.resolve(reply(practice ? graded : { dataset, disclosure_basis: "open" })));
+  assert.equal(exposed(), false, "obsolete success cannot reveal a blocked pair");
+  if (!practice) assert.match(screen.document.body.textContent, /Qh5/);
+  blocked = false;
+  // No signal. The next visible check must restore the selected pair.
+  for (let i = 0; i < 65 && !exposed(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+  assert.ok(exposed(), "missed settlement hint");
+  assert.equal(starts, Number(practice));
+  assert.equal(scans, practice ? 0 : 3);
+  await screen.visibility(true);
+  assert.equal(exposed(), false);
+  const before = reads;
+  await hint();
+  assert.equal(reads, before);
+  blocked = true;
+  await screen.visibility(false);
+  assert.equal(exposed(), false);
+  if (practice) {
+    blocked = false;
+    await hint();
+    await screen.click("Continue");
+    blocked = true;
+    await hint();
+    assert.equal(exposed(), false);
+    assert.equal(finishSignal.aborted, false);
+    assert.equal(JSON.parse(screen.storage.get("tempo.contrast.profile.practice")).finish, true);
+    await act(async () => finish.resolve(reply({ dataset, contrast: null })));
+    assert.equal(screen.storage.has("tempo.contrast.profile.practice"), false);
+  }
+  await screen.clear();
+  assert.equal(channels.size, 0);
+}
+
+for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]) test(`Consistency restoration after ${outcome}`, async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const c of [...channels]) c.onmessage(); });
+  const dataset = "profile";
+  const address = { basis: { selection: { dataset, repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4" }, { fen: otherFen, san: "Nf3" }] };
+  const unrelated = { ...pair, address: { ...address, positions: ["x", "y"] }, replies: [{ fen, san: "Qh5" }, pair.replies[1]] };
+
+  t.mock.timers.enable({ apis: ["Date"] });
+  let basis = "initial", scans = 0;
+  const optional = Promise.withResolvers();
+  const routes = [];
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    if (path === "/api/context") return reply({ dataset });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis: basis });
+    if (path === "/api/openings/consistency/scan") {
+      scans++;
+      if (basis === "settled" && (scans === 2 || outcome === "busy twice" && scans === 3)) {
+        return Response.json({ error: "Briefly occupied" }, { status: outcome === "permanent" ? 409 : 503 });
+      }
+      const pairs = basis === "initial" && outcome !== "route withheld" ? [unrelated] : [pair, unrelated];
+      return reply({ disclosure_basis: basis, positions: 4, matches: pairs.length, pairs });
+    }
+    if (path === "/api/openings/consistency/routes") {
+      const [first] = JSON.parse(options.body).positions;
+      routes.push(first);
+      if (basis === "protected" && first === "x") return optional.promise;
+      if (basis === "protected" && first === "left") {
+        return Response.json({ code: "repertoire_reply_withheld", error: "Lead-in withheld" }, { status: 409 });
+      }
+      return reply({ lines: ["Route " + first, "B"], targets: [leftTarget, rightTarget] });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  await screen.until(() => screen.button("Qh5 and Nf3"), "unrelated row");
+  if (outcome === "route withheld") {
+    basis = "protected";
+    await hint();
+    await screen.until(() => screen.button("Retry saved pair"), "addressed refusal");
+    assert.ok(screen.button("Qh5 and Nf3"));
+    assert.doesNotMatch(screen.document.body.textContent, /Route left|Saved reply Bc4/);
+    assert.deepEqual(routes, ["left", "left"]);
+    await screen.click("Qh5 and Nf3");
+    assert.ok(screen.button("Keep both replies"), "unrelated actions do not wait for the route");
+    await act(async () => optional.resolve(Response.json({}, { status: 503 })));
+    assert.ok(screen.button("Keep both replies"));
+    assert.ok(screen.button("Retry saved routes"));
+    assert.equal(scans, 2);
+    await screen.click("Bc4 and Nf3");
+    await screen.until(() => screen.button("Retry saved pair"), "withheld again");
+    basis = "settled";
+    await hint();
+    await screen.until(() => screen.document.body.textContent.includes("Route left"), "released route");
+  } else {
+    basis = "settled";
+    await hint();
+    assert.match(screen.document.body.textContent, /Briefly occupied/);
+    assert.equal(screen.button("Qh5 and Nf3"), undefined);
+    await hint();
+    assert.equal(scans, 2, "overlapping hints respect backoff");
+    t.mock.timers.tick(5000);
+    await hint();
+    if (outcome === "permanent") {
+      assert.equal(scans, 2);
+      await screen.click("Scan repertoire");
+    } else if (outcome === "busy twice") {
+      assert.equal(scans, 3);
+      t.mock.timers.tick(5000);
+      await hint();
+      assert.equal(scans, 3);
+      t.mock.timers.tick(5000);
+      await hint();
+    }
+    assert.ok(screen.button("Bc4 and Nf3"));
+    assert.doesNotMatch(screen.document.body.textContent, /Briefly occupied/);
+  }
+  t.mock.timers.tick(30000);
+  await hint();
+  assert.equal(scans, outcome === "busy twice" ? 4 : 3, "unchanged basis never polls the scan");
+});
+
+test("Visible Study card analysis conceals issued answers and restores the same draft without restarting Stockfish", async t => {
+  const screen = await mount(t, 'export { CardAnalysis } from "./src/card_analysis.jsx";');
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const channel of [...channels]) channel.onmessage(); });
+  let poll;
+  const arm = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 5000 && callback.name === "poll") { poll = callback; return; }
+    return arm(callback, delay, ...args);
+  });
+  const dataset = "issued";
+  const board = new Chess();
+  board.move("e4");
+  const route = { fen: board.fen(), moves: ["c7c5"] };
+  const editor = { kind: "tactic", editable: true, card: "original", version: "issued" };
+  const allowed = { dataset, boards: [{ route, editor, color: "black", ply: 0 }] };
+  let basis = "open", reads = 0, engines = 0, hold, draft;
+  t.mock.method(globalThis, "fetch", async path => {
+    const url = new URL(path, "https://tempo.test");
+    switch (url.pathname) {
+      case "/api/study/card-analysis":
+        assert.deepEqual(Object.fromEntries(url.searchParams), { dataset, kind: "tactic", id: "11" });
+        reads++;
+        if (hold) return hold.promise;
+        return reply(basis === "blind" ? { dataset, withheld: true } : allowed);
+      case "/api/openings/consistency/disclosure": return reply({ dataset, disclosure_basis: basis });
+      case "/api/openings/engine-moves": engines++; break;
+      case "/api/openings/pgn": return reply({ main: { fen: route.fen, moves: ["e7e5"] }, variations: [] });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("CardAnalysis", {
+    opened: { ref: { dataset, kind: "tactic", id: 11 } }, sounds: { play() {}, cancel() {} },
+    showLichess: true, close() {}, onAuthor: line => { draft = line; },
+  });
+  const answer = () => [...screen.document.querySelectorAll("button")].find(node => node.textContent.includes("c5"));
+  const controls = ["Edit", "Delete", "Analyze on Lichess", "Add analysis line to repertoire"];
+  const concealed = () => {
+    assert.equal(Boolean(answer()), false, "protected Sicilian reply is absent");
+    for (const label of controls) assert.equal(Boolean(screen.button(label)), false, label);
+    assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+  };
+  await screen.until(answer, "issued Sicilian reply");
+  for (const label of controls) assert.ok(screen.button(label), label);
+  hold = Promise.withResolvers();
+  await hint();
+  concealed();
+  const stale = hold;
+  hold = null;
+  basis = "blind";
+  await hint();
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.equal(reads, 2, "the superseded read retains its slot until it settles");
+  await act(async () => stale.resolve(reply(allowed)));
+  concealed();
+  assert.match(screen.document.body.textContent, /protected Study answer/);
+  basis = "settled";
+  await act(async () => poll());
+  await screen.until(answer, "released answer after missed hint");
+  await screen.click("Paste PGN");
+  await screen.paste("1...e5");
+  const beforeImport = engines;
+  await screen.click("Import PGN branches");
+  await screen.until(() => engines > beforeImport, "Stockfish on the draft");
+  const previous = engines;
+  const count = reads;
+  await act(async () => poll());
+  assert.equal(reads, count, "stable proof avoids reloading the card");
+  basis = "blind";
+  await act(async () => poll());
+  concealed();
+  assert.match(screen.document.body.textContent, /protected Study answer/);
+  basis = "unrelated";
+  await hint();
+  await screen.click("Add analysis line to repertoire");
+  assert.deepEqual(draft.moves, ["e7e5"]);
+  await act(async () => new Promise(resolve => arm(resolve, 180)));
+  assert.equal(engines, previous);
+  await screen.visibility(true);
+  concealed();
+  await screen.visibility(false);
+  await screen.until(() => screen.button("Edit"), "freshly authorized editor");
+  await screen.clear();
+  assert.equal(channels.size, 0);
+});
+
+test("mounted reply preview retains its physical delivery after closing the editor", async t => {
+  const screen = await mount(t, 'export { EditOpening } from "./src/edit_opening.jsx";');
+  const gate = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/openings/edit/preview") {
+      requests.push(request.signal);
+      if (requests.length === 1) await gate.promise;
+      return reply({kind:"blind"});
+    }
+    return reply({status:"unavailable"});
+  });
+  const line = { dataset:"A", id:"line", repertoire_id:"opening", name:"First line",
+    color:"white", start_at:0, revision:1, route:{fen:new Chess().fen(),moves:["e2e4"]} };
+  try {
+    for (let key = 0; key < 3; key++) {
+      await screen.render("EditOpening", {key, line, initialPly:0, initialMovement:"d2d4",
+        sounds:{cancel(){},play(){}}});
+      await screen.click("Preview reply replacement");
+    }
+    assert.equal(requests.length, 1, "an unmounted editor still owns the earlier delivery");
+    assert.equal(requests[0].aborted, true);
+    await act(async () => gate.resolve());
+    assert.equal(requests.length, 2, "only the latest edit resumes");
+    assert.match(screen.document.body.textContent, /Finish the current Study exercise/);
+  } finally { gate.resolve(); }
 });

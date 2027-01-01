@@ -26,8 +26,9 @@ fn coverage_drains_with_a_saturated_shared_pool() -> Result<()> {
         ready.await?;
         // Both real consumers must reach the dataset fence without a
         // model invocation, then release their slots before pool relief.
+        let admission = ScanAdmission::reserve()?;
         let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            let scan_error = prepare(path.clone(), writer.clone(), shutdown, scan)
+            let scan_error = prepare(path.clone(), writer.clone(), shutdown, admission, scan)
                 .await.unwrap_err();
             assert!(scan_error.0.is::<db::DatasetMismatch>());
             let nightly = super::super::priority::run_nightly_until(
@@ -231,6 +232,11 @@ fn seed_local_gap(db: &Connection, id: &str, scan: &Scan, moves: &[String]) -> R
     Projection::prepare(&forecast)?.insert(db, id)
 }
 
+fn preview_admission() -> Result<crate::optional_read::Admission> {
+    let reader = crate::optional_read::Reader::VariantPreview;
+    crate::optional_read::Admission::new(reader, reader.deadline())
+}
+
 fn variant_preview(value: serde_json::Value, dataset: &str) -> Result<crate::variant_authoring::Preview> {
     Ok(crate::variant_authoring::Preview { draft: serde_json::from_value(value)?, dataset: dataset.into() })
 }
@@ -318,7 +324,7 @@ async fn variant_scan_and_gap_save_require_an_authored_route_witness() -> Result
     // An old report's owner flag cannot authorize an edit on its own.
     seed_local_gap(&db, "unrelated", &unrelated, &[])?;
     let rejected = crate::variant_authoring::preview(
-        path.clone(),
+        path.clone(), preview_admission()?,
         variant_preview(draft("unrelated", &flank, "1... e5 2. Nc3"), &dataset)?,
     )
     .await;
@@ -351,7 +357,7 @@ async fn variant_scan_and_gap_save_require_an_authored_route_witness() -> Result
     let draft = draft("local", &ruy, "3... a6 4. Ba4");
     let writer = crate::writer::Writer::start(db, None)?;
     let Json(preview) =
-        crate::variant_authoring::preview(path.clone(), variant_preview(draft.clone(), &dataset)?)
+        crate::variant_authoring::preview(path.clone(), preview_admission()?, variant_preview(draft.clone(), &dataset)?)
             .await
             .map_err(|error| error.0)?;
     assert_eq!(preview["destination"], "variant");
@@ -446,7 +452,7 @@ async fn shared_transposition_can_save_to_local_endpoint() -> Result<()> {
         "pgn":"1. Nf3 d5 2. g3 c5 3. Bg2"
     });
     let Json(preview) =
-        crate::variant_authoring::preview(path.clone(), variant_preview(draft.clone(), &dataset)?)
+        crate::variant_authoring::preview(path.clone(), preview_admission()?, variant_preview(draft.clone(), &dataset)?)
             .await
             .map_err(|error| error.0)?;
     assert_eq!(preview["destination"], "variant");
@@ -504,7 +510,7 @@ async fn variant_reentry_follows_changed_shared_coverage_without_restoring_disca
         "pgn":pgn
     });
     let Json(preview) =
-        crate::variant_authoring::preview(path.clone(), variant_preview(draft.clone(), &dataset)?)
+        crate::variant_authoring::preview(path.clone(), preview_admission()?, variant_preview(draft.clone(), &dataset)?)
             .await
             .map_err(|error| error.0)?;
     assert_eq!(preview["shared_reentry"], true);

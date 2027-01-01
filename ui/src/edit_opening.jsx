@@ -3,7 +3,8 @@ import { authorizeCardEditor } from "./study_card_actions.js";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readViewWithRetry, visibleRead } from "./api.js";
+import { useWorkspaceDisclosure } from "./analysis_source.js";
+import { disposableAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -151,7 +152,8 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const route = useMemo(() => ({ fen: viewingRoute.fen, moves: viewingRoute.moves.slice(0, ply) }), [viewingRoute, ply]);
   const board = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const analysis = useWorkspaceAnalysis({ game: board, route, book, dataset: line.dataset, active: authorized && toolsOpen && !comparingEdit });
+  const analysis = useWorkspaceAnalysis({ game: board, route, book, dataset: line.dataset,
+    active: authorized && toolsOpen && !comparingEdit, pauseEngine: !authorized && toolsOpen && !comparingEdit });
   const invalidPrefix = line.route.moves.slice(0, line.start_at).some((move, i) => move !== moves[i]);
   const issue = error || (invalidPrefix ? "Keep the moves leading to this line’s starting position." : "") ||
     (focused && moves.length < initialPly ? "Keep the moves leading to this position." : "");
@@ -212,8 +214,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     setFailure("");
     try {
       const { kind, ...input } = entry.command;
-      const result = await api("openings/edit/preview", input,
-        AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]), { requireJson: true });
+      const result = await disposableAttempt("openings/edit/preview", input, controller.signal, 3000);
       if (controller.signal.aborted) return;
       if (result?.kind === "ready" && Array.isArray(result.affected) && /^[a-f0-9]{64}$/.test(result.basis ?? "")) {
         setImpact({ key: previewKey, entry: { ...entry, command: { ...entry.command, preview: result.basis } },
@@ -405,7 +406,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     </div></div></section>;
 }
 
-function editorAddress({ dataset, card, version }) {
+export function editorAddress({ dataset, card, version }) {
   return new URLSearchParams({ dataset, card, ...(version ? { version } : {}) }).toString();
 }
 
@@ -423,20 +424,16 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
   const [load, setLoad] = useState(0);
   const query = editorAddress(target);
   const dataset = target.dataset;
-  useLayoutEffect(() => {
-    const hide = () => { if (document.hidden) setState(null); };
-    document.addEventListener("visibilitychange", hide);
-    return () => document.removeEventListener("visibilitychange", hide);
-  }, []);
+  const disclosure = useWorkspaceDisclosure(parentAuthorized);
   function failed(error) {
     setState({ kind: "failed", message: error.message, code: error.code,
       activity: error.activity, authorization: error.authorization });
   }
   useLayoutEffect(() => {
-    if (!parentAuthorized) setState(null);
-  }, [parentAuthorized]);
+    setState(null);
+  }, [disclosure]);
   useEffect(() => {
-    if (!parentAuthorized) return;
+    if (disclosure === null) return;
     return visibleRead(async signal => {
       try {
         const line = await readViewWithRetry("openings/edit?" + query, signal);
@@ -444,7 +441,7 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
         if (line?.kind === "editable" && line.dataset === dataset) {
           const key = JSON.stringify([line.dataset, line.id, line.revision, line.ply, line.route]);
           setWitness(previous => previous?.key === key ? previous : { key, line });
-          setState({ kind: "editable" });
+          setState({ kind: "editable", disclosure });
         } else {
           setState({ kind: "unavailable" });
         }
@@ -452,7 +449,7 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
         if (!signal.aborted && !document.hidden) failed(error);
       }
     }, undefined, { refreshOnReturn: true });
-  }, [query, dataset, load, parentAuthorized]);
+  }, [query, dataset, load, disclosure]);
   async function unlock() {
     setState(null);
     try {
@@ -463,13 +460,19 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
     }
   }
 
-  const authorized = parentAuthorized && !document.hidden && state?.kind === "editable";
+  const authorized = parentAuthorized && !document.hidden && state?.kind === "editable" && state.disclosure === disclosure;
   const message = !state ? "Loading the saved line…"
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
   return <>
     {witness && <EditOpening key={witness.key} authorized={authorized} allowEndExercise={allowEndExercise} line={witness.line}
       initialPly={witness.line.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
-      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} onAuthor={onAuthor} analysisDraft={analysisDraft}
+      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison}
+      onAuthor={onAuthor && (draft => onAuthor({
+        ...draft,
+        ...(target.analysisRef ? { analysisRef: target.analysisRef } : {}),
+        savedRef: draft.savedRef ?? { kind: "edit", dataset, card: target.card, version: target.version,
+          id: witness.line.id, revision: witness.line.revision },
+      }))} analysisDraft={analysisDraft}
       draftRetention={draftRetention} witnessKey={witness.key} onExternal={onExternal} />}
     {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
       <p role={state ? "alert" : "status"}>{message}</p>
@@ -499,7 +502,7 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
   const route = useMemo(() => ({ fen: line.route.fen, moves: moves.slice(0, ply) }), [line.route.fen, moves, ply]);
   const game = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: authorized && !editing });
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: authorized && !editing, pauseEngine: !authorized });
   const next = authored && !stale && line.route.moves[ply] && route.moves.every((move, i) => move === line.route.moves[i])
     ? [line.route.moves[ply]] : [];
   function explore(uci) {

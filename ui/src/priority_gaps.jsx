@@ -1,3 +1,4 @@
+import { usePreparation } from "./preparation.js";
 import { DefaultShortcut, suggestedDestination, useCoverageDefaults } from "./coverage_defaults.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readViewWithRetry, visibleRead } from "./api.js";
@@ -74,7 +75,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
   const [closed, setClosed] = useState(null);
   const [continuation, setContinuation] = useState(null);
   const [error, setError] = useState("");
-  const [refresh, setRefresh] = useState(0);
+  const [reload, setReload] = useState(0);
+  const preparation = usePreparation(endpoint, dataset, 2500);
   const [boardCheck, setBoardCheck] = useState(0);
   const [saveBusy, setSaveBusy] = useState(false);
   const [appending, setAppending] = useState(false);
@@ -223,7 +225,6 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
 
   useLayoutEffect(() => {
     if (outside) return;
-    let admitted = null;
     return visibleRead(async signal => {
       if (append.current) return;
       const revision = authorization.current;
@@ -232,27 +233,17 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       const pageSignal = AbortSignal.any([signal, request.signal]);
       initialPage.current = request;
       try {
-        const page = await readViewWithRetry(endpoint + "?" + new URLSearchParams({ dataset }), pageSignal);
+        const page = await readViewWithRetry(endpoint + "?" + new URLSearchParams({ dataset }), pageSignal, endpoint);
         if (initialPage.current === request) initialPage.current = null;
         if (pageSignal.aborted || revision !== authorization.current || epoch !== receiptEpoch.current) return;
         adopt(page);
-        const adopted = authorization.current;
-        if (admitted !== page.input_version && !page.refreshing &&
-            (refresh || page.stale || page.status === "unavailable")) {
-          admitted = page.input_version;
-          try {
-            await disposableAttempt(endpoint, { dataset }, signal, 2500);
-          } catch (error) {
-            if (!signal.aborted && adopted === authorization.current) setError(error.message);
-          }
-        }
       } catch (error) {
         if (!pageSignal.aborted && revision === authorization.current) rankedReadFailed(error);
       } finally {
         if (initialPage.current === request) initialPage.current = null;
       }
     }, 1800, { refreshOnReturn: true });
-  }, [dataset, refresh, outside]);
+  }, [dataset, reload, outside]);
 
   function settledRow(generation, index, settled = closed) {
     return settled?.generation === generation && settled.ordinals.has(index);
@@ -322,7 +313,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       const revision = authorization.current;
       const continueAfterPublication = direction > 0 ? () => {
         setContinuation({ generation: snapshot.generation, index: index - direction, skip });
-        setRefresh(value => value + 1);
+        setReload(value => value + 1);
       } : undefined;
       void more(snapshot, offset, continueAfterPublication).then(page => {
         if (revision !== authorization.current || document.hidden || !latest.current?.gaps) return;
@@ -364,7 +355,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     setAppending(true);
     try {
       const query = new URLSearchParams({ dataset, generation: snapshot.generation, offset });
-      const page = await readViewWithRetry(endpoint + "?" + query, request.signal);
+      const page = await readViewWithRetry(endpoint + "?" + query, request.signal, endpoint + "/page");
       const current = latest.current;
       if (request.signal.aborted || current?.generation !== snapshot.generation) return;
       if (page.dataset === dataset && page.status === "changed") {
@@ -394,6 +385,13 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     return command.draft.address ?? command.draft;
   }
 
+  function preparePriorities() {
+    const revision = authorization.current;
+    void preparation.offer({ dataset }, failure => {
+      if (revision === authorization.current) setError(failure.message);
+    });
+  }
+
   function closeGap({ report: generation, gap: index }) {
     setClosed(previous => {
       const ordinals = new Set(previous?.generation === generation ? previous.ordinals : []);
@@ -404,7 +402,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     receiptEpoch.current += 1;
     initialPage.current?.abort();
     setContinuation({ generation, index });
-    setRefresh(value => value + 1);
+    setReload(value => value + 1);
   }
 
   useEffect(() => {
@@ -443,7 +441,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     if (receipt?.command !== command.command || !verified) {
       throw new Error("Save acknowledgement was incomplete. Retry the same save.");
     }
-    await settleCommand(storage, "save", command, { report: address.report });
+    const settled = await settleCommand(storage, "save", command, { report: address.report });
+    if (settled && mounted.current) preparePriorities();
   }
 
   async function saveAction(getCommand) {
@@ -528,7 +527,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       const current = activeMarkGap(command);
       if (advance && current && permission === authorization.current && !document.hidden) next(current);
       // An active board already has its own disclosure-aware report poll.
-      if (!activeBoard.current) setRefresh(value => value + 1);
+      if (!activeBoard.current) setReload(value => value + 1);
     } catch (error) {
       // These replies come from the addressed transaction after receipt lookup.
       const stale = error.status === 409 && error.code === "stale_gap";
@@ -543,7 +542,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       if (mounted.current && !document.hidden && permission === authorization.current) {
         if (withheld) {
           if (activeMarkGap(command)) invalidate();
-          if (!activeBoard.current) setRefresh(value => value + 1);
+          if (!activeBoard.current) setReload(value => value + 1);
         }
         setMarkError(error.message);
       }
@@ -622,7 +621,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       }}>Outside repertoire moves</button>
       {view?.prepared_at && <p>Last prepared {new Date(view.prepared_at).toLocaleString()}</p>}
       {view?.nightly?.status === "unavailable" && <p role="status">Nightly preparation was unavailable. You can refresh now.</p>}
-      <button type="button" disabled={view?.refreshing || view?.status === "preparing"} onClick={() => setRefresh(n => n + 1)}>
+      <button type="button" disabled={preparation.busy || view?.refreshing || view?.status === "preparing"} onClick={preparePriorities}>
         Refresh priorities
       </button>
       {(!view || view.status === "preparing" || view.refreshing) && <p role="status">Preparing coverage and game evidence…</p>}
@@ -668,7 +667,7 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
     boardRead.current = read;
     try {
       const query = new URLSearchParams({ dataset, generation: active.snapshot.generation, ordinal: active.index });
-      const page = await readViewWithRetry(endpoint + "/gap?" + query, signal);
+      const page = await readViewWithRetry(endpoint + "/gap?" + query, signal, endpoint + "/gap");
       if (signal.aborted) return;
       if (page.status === "withheld" || page.disclosure_basis !== active.snapshot.disclosure_basis) onWithheld();
       else if (page.position !== active.row.position || page.color !== active.row.color) setResult({ error: "The selected position changed." });

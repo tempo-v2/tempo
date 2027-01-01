@@ -472,10 +472,14 @@ async fn serve_engine(
             drop(reader);
             return progressive_roots(stream, engine, admission, request.fen, accepted_at).await;
         }
-        EngineMode::CompareReplies { moves } => {
-            let deadline = accepted_at + Duration::from_secs(5);
-            let result =
-                compare_replies(engine, admission, request.fen, moves, &mut reader, deadline).await;
+        EngineMode::CompareReplies { moves, remaining_ms } => {
+            let budget = Duration::from_millis(u64::from((*remaining_ms).min(wire::REPLY_COMPARISON_MAX_MILLIS)));
+            let deadline = accepted_at + budget;
+            let result = if deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
+                wire::ReplyComparison::Unavailable
+            } else {
+                compare_replies(engine, admission, request.fen, moves, &mut reader, deadline).await
+            };
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &result)).await??;
             return Ok(());
@@ -712,7 +716,7 @@ async fn compare_replies(
         return ReplyComparison::Busy;
     };
     let result = engine
-        .analyze_until(
+        .analyze_before(
             Request {
                 fen,
                 options: Options {
@@ -720,8 +724,9 @@ async fn compare_replies(
                     depth: wire::REPLY_COMPARISON_DEPTH,
                 },
             },
+            (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
             async {
-                let _ = timeout_at(deadline, reader.read_u8()).await;
+                let _ = reader.read_u8().await;
             },
         )
         .await;
@@ -1575,6 +1580,29 @@ done
             assert_eq!(handled?, Turn::Idle);
         }
         fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn comparison_worker_obeys_remaining_budget() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (scratch, executable) = watch_fixture("compare-budget")?;
+        let engine = Stockfish::new(executable);
+        let admission = Semaphore::new(1);
+        let (mut client, server) = UnixStream::pair()?;
+        let request = serde_json::json!({
+            "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "mode": {"compare_replies":{"moves":["e2e4","d2d4"],"remaining_ms":600}}
+        });
+        client.write_all(format!("{request}\n").as_bytes()).await?;
+        // Keep the client connected. The worker must stop its own stalled search.
+        timeout(Duration::from_millis(1500), serve_engine(
+            server, &engine, &admission, EngineService::Analysis, Instant::now(),
+        )).await.context("comparison restarted the worker budget")??;
+        assert!(scratch.0.join("search-started").exists());
+        assert_eq!(admission.available_permits(), 1);
+        let response: Value = wire::read(&mut client).await?;
+        assert_eq!(response["status"], "unavailable");
         Ok(())
     }
 

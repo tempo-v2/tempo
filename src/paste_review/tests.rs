@@ -1,4 +1,5 @@
 use super::*;
+use crate::application::{review_command as command, review_status as status};
 use db::Database;
 fn request(db: &Connection) -> Result<Input> {
     let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main;
@@ -100,7 +101,8 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
     };
     assert_eq!(invoke(input).await.map_err(|e| e.0)?.status(), Code::OK);
     assert!(step(path.clone(), &writer).await?);
-    let before = lookup(path.clone(), address.clone()).await?.unwrap();
+    let before = get(&Database::read(&path)?, &address)?.unwrap();
+
     assert_eq!(before.state, "waiting");
     let observer = Database::read(&path)?;
     let version = || observer.query_row("pragma data_version", [], |r| r.get::<_, i64>(0));
@@ -140,11 +142,40 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
         Code::OK
     );
     assert_eq!(version()?, baseline);
-    let after = lookup(path, address).await?.unwrap();
+    let after = get(&Database::read(&path)?, &address)?.unwrap();
+
     assert_eq!(
         (after.generation, after.expires),
         (before.generation, before.expires)
     );
+
+    // A failed disclosure projection cannot veto Pause or its receipt.
+    let mut pause = request(&observer)?;
+    pause.expected = Some(before.command);
+    pause.command = "105d8f82-5410-4572-9d60-13589aa55915".into();
+    let packet = serde_json::to_value(&pause)?;
+    for _ in 0..2 {
+        let reply = super::command(
+            path.clone(),
+            writer.clone(),
+            "pause".into(),
+            serde_json::from_value(packet.clone())?,
+            Instant::now(),
+            |_| anyhow::bail!("disclosure unavailable"),
+        )
+        .await
+        .map_err(|e| e.0)?;
+        let bytes = axum::body::to_bytes(reply.into_body(), 16384).await?;
+        let receipt: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(receipt["command"], pause.command);
+        assert_eq!(receipt["state"], "paused");
+        assert_eq!(receipt["withheld"], true);
+        assert!(receipt.get("records").is_none());
+        assert_eq!(
+            get(&observer, &address)?.unwrap().generation,
+            before.generation + 1
+        );
+    }
     Ok(())
 }
 
@@ -271,5 +302,220 @@ fn dispatch_rotates_without_game_or_learning_access() -> Result<()> {
     assert_eq!(publish(&db, &turn, advanced, delay, at)?, 1);
     assert_eq!(selected(&db, at)?.address.browser, second.address.browser);
     assert_eq!(db.total_changes(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_report_respects_current_blind_positions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("retained.sqlite");
+    let db = Database::init(&path)?;
+    let route = chess::parse_gap_pgn("1. f3 e5 2. g4 Nc6 *")?.main;
+    for (card, ply, answer) in [
+        ("mate", 3, "d8h4"),
+        ("other", 2, "g2g3"),
+        ("book", 0, "e2e4"),
+    ] {
+        let board = chess::board_at(&route, ply)?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES(?1,'tactic','Blind',?2,?3,?4,?5)",
+            params![
+                card,
+                chess::color_name(board.turn()),
+                chess::fen(&board),
+                chess::position_id(&board),
+                json!([answer]).to_string()
+            ],
+        )?;
+    }
+    let mut start = serde_json::to_value(request(&db)?)?;
+    start["moves"] = json!(route.moves);
+    start["color"] = json!("black");
+    start["migrated_expires"] = json!(now() + DAY);
+    start["records"] = json!([{"done":true},{"done":true,"hit":{
+        "best":"d8h4","mate":"missed","bestScore":{"kind":"mate","winner":"black","moves":1},
+        "playedScore":{"kind":"centipawns","white":20},"secondScore":{"kind":"centipawns","white":15}
+    }}]);
+    let address = serde_json::to_value(serde_json::from_value::<Address>(start.clone())?)?;
+    let preview =
+        json!({"fen":route.fen,"moves":route.moves,"dataset":start["dataset"],"color":"black"});
+    let writer = Writer::start(db, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let app = std::sync::Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+    let server =
+        tokio::spawn(axum::serve(listener, crate::router(dir.path(), port, app)).into_future());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let post = async |endpoint: &str, body: &Value| -> Result<Value> {
+        Ok(client
+            .post(format!("http://127.0.0.1:{port}/api/games/{endpoint}"))
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let issue = async |card: &'static str| -> Result<()> {
+        writer
+            .foreground(move |db| crate::study_store::issue(db, Some((card, "tactic"))))
+            .await
+    };
+    let saved = post("review/start", &start).await?;
+    assert_eq!(saved["records"][1]["hit"]["best"], "d8h4");
+    let observer = Database::read(&path)?;
+    let version = || observer.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    issue("other").await?;
+    assert_eq!(post("review/status", &address).await?, saved);
+    issue("mate").await?;
+    let before = version()?;
+    let withheld = json!({"state":"complete","expires":saved["expires"],"command":saved["command"],
+        "fen":route.fen,"moves":route.moves,"color":"black","withheld":true});
+    assert_eq!(post("review/status", &address).await?, withheld);
+    assert_eq!(post("review/start", &start).await?, withheld);
+    assert_eq!(version()?, before);
+    let mut fresh = start.clone();
+    fresh["browser"] = json!("06cf04fd-98ba-4c84-bc3f-384d1378eb30");
+    assert_eq!(post("review/start", &fresh).await?, withheld);
+    issue("book").await?;
+    assert_eq!(post("review/status", &address).await?, withheld);
+    assert_eq!(post("preview", &preview).await?["withheld"], true);
+    writer
+        .foreground(|db| crate::study_store::issue(db, None))
+        .await?;
+    assert_eq!(post("review/status", &address).await?, saved);
+    assert_eq!(post("review/start", &start).await?, saved);
+    server.abort();
+    writer.close();
+    Ok(())
+}
+
+const PROJECTION_COMMAND: &str = "1c6efd74-e13a-445e-bf43-1660ddc20950";
+
+pub(super) fn assert_projection_slot(command: &str) {
+    if command == PROJECTION_COMMAND {
+        assert_eq!(
+            Reader::PasteReview.slot().available_permits(),
+            0,
+            "report outside reader slot"
+        );
+        assert!(
+            PROJECTION_READER.replace(false),
+            "projection left disclosure worker"
+        );
+    }
+}
+
+thread_local! {
+    static PROJECTION_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[tokio::test]
+async fn paste_delivery_keeps_reader_through_projection() -> Result<()> {
+    fn disclose(_: &Connection) -> Result<Vec<String>> {
+        PROJECTION_READER.set(true);
+        Ok(vec!["unrelated".into()])
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("projection.sqlite");
+    let db = Database::init(&path)?;
+    let mut input = request(&db)?;
+    input.command = PROJECTION_COMMAND.into();
+    let body = serde_json::to_value(&input)?;
+    let writer = Writer::start(db, None)?;
+    for _ in 0..2 {
+        let response = super::command(
+            path.clone(),
+            writer.clone(),
+            "start".into(),
+            serde_json::from_value(body.clone())?,
+            Instant::now(),
+            disclose,
+        )
+        .await
+        .map_err(|e| e.0)?;
+        let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
+        assert!(serde_json::from_slice::<Value>(&bytes)?["records"].is_array());
+    }
+    let response = super::status(path, input.address, disclose)
+        .await
+        .map_err(|e| e.0)?;
+    let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
+    assert!(serde_json::from_slice::<Value>(&bytes)?["records"].is_array());
+    writer.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn paste_projection_stops_at_ply_and_expired_admission_preserves_acceptance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("expired.sqlite");
+    let db = Database::init(&path)?;
+    let mut input = request(&db)?;
+    let job = Job::prepare(&mut input)?;
+    let calls = std::cell::Cell::new(0);
+    let error = job
+        .overlaps(&["unrelated".into()], &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 2
+        })
+        .unwrap_err();
+    assert!(error.is::<optional_read::Unavailable>());
+    assert_eq!(calls.get(), 2);
+
+    let row = decide(&db, "start", &input, "digest".into(), Some(job))?.unwrap();
+    let expected =
+        json!({"state":row.state,"command":row.command,"expires":row.expires,"withheld":true});
+    let response = accepted(
+        path,
+        input.address.dataset.clone(),
+        row,
+        Instant::now(),
+        |_| panic!("expired projection ran"),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 512).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
+    assert_eq!(get(&db, &input.address)?.unwrap().command, input.command);
+    Ok(())
+}
+
+#[test]
+fn scheduled_but_unevaluated_turns_do_not_withhold_the_report() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::init(&root.path().join("partial.db"))?;
+    let mut input = request(&db)?;
+    let mut job = Job::prepare(&mut input)?;
+    assert_eq!(job.turns, [0, 2]);
+    job.records[0].done = true;
+    let route = chess::Route { fen: job.fen.clone(), moves: job.moves.clone() };
+    let position = |ply| -> Result<String> { Ok(chess::position_id(&chess::board_at(&route, ply)?)) };
+    let initial = decide(&db, "start", &input, "partial".into(), Some(job))?.unwrap();
+    let mut retained: Job = serde_json::from_str(&initial.payload)?;
+    let writes = db.total_changes();
+    let deliver = |job: &Job, ply| -> Result<Value> {
+        let mut row = get(&db, &input.address)?.unwrap();
+        row.payload = serde_json::to_string(job)?;
+        row.response(Some(vec![position(ply)?]), &|| false)
+    };
+    for failures in [0, 2] {
+        retained.records[1].failures = failures;
+        let result = deliver(&retained, 2)?;
+        assert_eq!(result["records"], json!([{"done":true,"hit":null},null]));
+        assert_eq!(result["command"], initial.command);
+        assert_eq!(deliver(&retained, 0)?["withheld"], true);
+    }
+    for confirm in [true, false] {
+        retained.records[1] = Record { confirm, done: !confirm, ..Record::default() };
+        assert_eq!(deliver(&retained, 2)?["withheld"], true);
+        assert!(deliver(&retained, 3)?["records"].is_array());
+    }
+    retained.turns.pop();
+    assert_eq!(deliver(&retained, 2)?["withheld"], true);
+    assert_eq!(db.total_changes(), writes);
     Ok(())
 }

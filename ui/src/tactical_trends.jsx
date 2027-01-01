@@ -1,3 +1,4 @@
+import { tacticalReport, useTacticalReport } from "./tactical_report.js";
 import React, { useEffect, useMemo, useState } from "react";
 import { readViewWithRetry, visibleRead } from "./api.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -8,32 +9,30 @@ const number = n => n.toLocaleString();
 const move = value => typeof value === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value);
 const ranges = [[30, "30 days"], [90, "90 days"], [365, "Year"], ["all", "All history"]];
 
-function Opportunities({ dataset, revision, start, end, motif, selected, open, close, refresh, onDatasetChanged }) {
+function Opportunities({ dataset, revision, start, end, motif, selected, retained, open, close, refresh, onDatasetChanged }) {
   const [outcome, filter] = useState("");
   const [pages, setPages] = useState([null]);
-  const [result, setResult] = useState(null);
   const cursor = pages.at(-1);
   const query = new URLSearchParams({ dataset, revision, start, end, ...(motif && { motif }),
     ...(outcome && { outcome }), ...(cursor && { cursor }) }).toString();
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const data = await readViewWithRetry("games/tactical-opportunities?" + query, signal);
-      if (data?.dataset !== dataset || data.revision !== revision || !Array.isArray(data.items) ||
-          data.items.length > 25 || !(data.next === null || (typeof data.next === "string" && data.next)) ||
-          !data.items.every(row => row.day >= start && row.day <= end && typeof row.game === "string" &&
-            typeof row.white === "string" && typeof row.black === "string" && typeof row.motif === "string" &&
-            (!motif || row.motif === motif) && (!outcome || row.outcome === outcome) && Object.hasOwn(outcomes, row.outcome) &&
-            count(row.ply) && row.ply < 1024 && move(row.played) && (row.solution === "" || move(row.solution)))) {
-        throw new Error("The tactical opportunities reply was incomplete.");
-      }
-      if (!signal.aborted) setResult({ query, data });
-    } catch (error) {
-      if (signal.aborted) return;
-      if (error.code === "game_dataset_changed") onDatasetChanged();
-      else setResult({ query, error: error.status === 409 ? "Analysis has changed. Reload to see the latest results." : error.message });
+  const pageReport = useMemo(() => tacticalReport(query, async signal => {
+    const data = await readViewWithRetry("games/tactical-opportunities?" + query, signal, "games/tactical-opportunities");
+    if (data?.dataset !== dataset || data.revision !== revision || !Array.isArray(data.items) ||
+        data.items.length > 25 || !(data.next === null || (typeof data.next === "string" && data.next)) ||
+        !data.items.every(row => row.day >= start && row.day <= end && typeof row.game === "string" &&
+          typeof row.white === "string" && typeof row.black === "string" && typeof row.motif === "string" &&
+          (!motif || row.motif === motif) && (!outcome || row.outcome === outcome) && Object.hasOwn(outcomes, row.outcome) &&
+          count(row.ply) && row.ply < 1024 && move(row.played) && (row.solution === "" || move(row.solution)))) {
+      throw new Error("The tactical opportunities reply was incomplete.");
     }
-  }, undefined, { refreshOnReturn: true }), [query]);
-  const visible = result?.query === query ? result : null;
+    return { ...data, rows: data.items.map(row => ({
+      id: row.game, ply: row.ply, played: row.played, motif: row.motif,
+      trendOutcome: outcomes[row.outcome], movement: row.solution, continuation: row.solution ? [row.solution] : [],
+    })) };
+  }), [query]);
+  const report = retained?.query === query ? retained : pageReport;
+  const visible = useTacticalReport(report, onDatasetChanged);
+  const stale = visible?.failure?.status === 409 && visible.failure.code !== "opening_answer_withheld";
   const data = visible?.data;
   return <section className="trend-results" aria-label="Tactical opportunities">
     <div className="page-heading"><h3>{motif || "All motifs"} · {start} – {end}</h3>
@@ -45,12 +44,11 @@ function Opportunities({ dataset, revision, start, end, motif, selected, open, c
         }}>{label}</button>)}
     </div>
     {!visible && <p role="status">Loading opportunities…</p>}
-    {visible?.error && <p role="alert">{visible.error} <button onClick={refresh}>Reload trends</button></p>}
+    {visible?.error && <p role="alert">{stale ? "Analysis has changed. Reload to see the latest results." : visible.error} <button onClick={refresh}>Reload trends</button></p>}
     {data?.items.length === 0 && <p>No verified opportunities match these filters.</p>}
     {data?.items.map(row => <button className="trend-game" key={row.game + ":" + row.ply}
       aria-pressed={selected?.id === row.game && selected.ply === row.ply}
-      onClick={() => open({ id: row.game, dataset, ply: row.ply, played: row.played, motif: row.motif,
-        trendOutcome: outcomes[row.outcome], movement: row.solution, continuation: row.solution ? [row.solution] : [] })}>
+      onClick={() => open({ id: row.game, dataset, ply: row.ply, report })}>
       <span>{row.day} · {row.white} vs {row.black} · Ply {row.ply + 1}</span>
       <strong>{row.motif} · {outcomes[row.outcome]}</strong>
     </button>)}

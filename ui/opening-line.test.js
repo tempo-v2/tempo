@@ -232,9 +232,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance } of [
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance, withheld, leaveAck } of [
+      { withheld: true },
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
+      { interrupted: true }, { interrupted: true, leaveAck: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
     ]) {
       let baseline;
       for (const title of earlyLeave || edited || preparingAdvance ? titles.slice(0, 1) : titles) {
@@ -348,7 +349,15 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
               if (edited) return Response.json({ code: "stale_dataset" }, { status: 409 });
-              if (trace.next.length === 1) return loseDelivery(3000)();
+              if (trace.next.length === 1) {
+                // The timeout rejects delivery. Only physical settlement permits the retry.
+                assert.equal(attemptDeadline?.delay, 3000);
+                const { expire } = attemptDeadline;
+                return new Promise((_, reject) => {
+                  options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+                  queueMicrotask(expire);
+                });
+              }
               if (nextReply) await nextReply.promise;
               return Response.json(interrupted ? {
                 ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 },
@@ -358,11 +367,19 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const intent = JSON.parse(options.body);
               assert.deepEqual(intent, globalThis.openingJournal.pending.intent);
               trace.posted.push(intent);
+              if (withheld) {
+                current = { ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 } };
+                return Response.json({ dataset, run: intent.run, revision: intent.revision,
+                  accepted: true, code: "opening_answer_withheld" });
+              }
               if (lostOpeningReceipt?.revision === intent.revision) {
                 assert.deepEqual(intent, trace.commands.at(-1), "recover the exact interrupted command");
                 const receipt = lostOpeningReceipt;
                 lostOpeningReceipt = null;
                 await retryOpeningReply.promise;
+                if (leaveAck && intent.action.kind === "leave") {
+                  return Response.json({ dataset, run, revision: intent.revision, accepted: true, code: "view_unavailable" });
+                }
                 return Response.json(receipt);
               }
               if (lostReviewReceipt?.revision === intent.revision) {
@@ -446,6 +463,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
           "opening board and aggregate counts arrive");
           assertQuietScreen();
           assertNoActiveCount();
+          if (withheld) {
+            await clickAction("Reveal answer");
+            await until(() => trace.resolved.length && !globalThis.openingJournal.pending &&
+              document.querySelector('[aria-label="Interactive chessboard"]')?.getAttribute("aria-disabled") === "false",
+            "withheld Reveal settles its journal and refreshes Current");
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["reveal"]);
+            assert.deepEqual(trace.resolved, trace.posted);
+            assert.deepEqual(trace.next, []);
+            assert.equal(button("Retry"), undefined);
+            continue;
+          }
           if (interrupted) {
             if (!retained) {
               await move("c2c3");
@@ -485,6 +513,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
             await openMenu();
             await act(async () => retryOpeningReply.resolve());
             await until(() => globalThis.openingJournal.leave, "the original Leave was acknowledged");
+            assert.deepEqual(globalThis.openingJournal.leave, trace.posted.at(-1));
+            assert.equal(trace.resolved.filter(i => i.action.kind === "leave").length, 1);
+            assert.equal(globalThis.openingJournal.pending, null);
             assert.equal(trace.next.length, 0, "accepted Leave holds Next while the menu is open");
             assert.deepEqual(trace.posted.at(-1), trace.posted.at(-2));
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
@@ -1056,11 +1087,12 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     dataset, attempt: run, color: "white", fen: position.fen(), legal: [],
     opening: {
       run, revision: 4, index: 0, prompts: 2, phase: "accepted", role: null,
-      assessment: null, repertoire_label: "Italian repertoire",
+      assessment: null, repertoire_label: "Stale inline name",
       feedback: { before, moves: ["e2e4"], shown: null, correct: true, rating: null },
     },
   };
   const requests = [];
+  const names = [];
   const commands = [];
   const glyphs = () => Response.json({ move: ["only_move"], played: ["white_better"] });
   const deferred = Promise.withResolvers();
@@ -1070,6 +1102,10 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   let poisonedNote;
   t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname === "/api/study/opening-label") {
+      names.push(url.search);
+      return Response.json("Italian repertoire");
+    }
     requests.push(url.pathname + url.search);
     if (url.pathname === "/api/study/mistake") {
       if (poisonedNote) return Response.json(poisonedNote);
@@ -1103,6 +1139,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
           card, send: command => commands.push(command), playbackDelayMs: 0,
           sounds: { cancel() {}, play() {}, activation() {} },
         })));
+        assert.equal(document.querySelector(".opening-repertoire-heading").textContent, "Italian repertoire");
+        assert.deepEqual(names.splice(0), [`?dataset=${dataset}&run=${run}`]);
         if (!settled) {
           assert.deepEqual(requests, []);
           assert.equal(document.querySelector('[alt="Only move"]'), null);

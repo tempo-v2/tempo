@@ -220,7 +220,7 @@ pub(crate) mod exclusion;
 mod combined;
 mod scan;
 pub use catalog::authored_reply_revision as revision;
-pub use scan::{ScanFailure, start};
+pub(crate) use scan::{ScanAdmission, ScanFailure, start};
 #[cfg(test)]
 pub(crate) use scan::{ProcessFixture, hold_shutdown_reaper};
 

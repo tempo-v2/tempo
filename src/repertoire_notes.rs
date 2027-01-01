@@ -121,7 +121,7 @@ impl Scope {
 
 /// Import previews read exactly the requested notes. A separate, explicit
 /// annotation request reads only notes at the uploaded PGN's parent positions.
-pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
+pub fn preview(db: &mut Connection, input: Preview, stopped: &dyn Fn() -> bool) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let scope = input.scope;
     scope.validate(&tx)?;
@@ -139,6 +139,7 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
     );
     let mut examined = 0;
     for address in input.notes {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
         let fen = address.fen;
         if let Some(movement) = address.movement {
             ensure!(!annotate, Rejected("Mixed preview requests"));
@@ -172,6 +173,7 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
             MAX_LINES + 1 - examined,
         ))?;
         while let Some(row) = rows.next()? {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
             examined += 1;
             ensure!(
                 examined <= MAX_LINES,

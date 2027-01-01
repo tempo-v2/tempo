@@ -7,6 +7,18 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
+async function studyChanged() {
+  const sender = new BroadcastChannel("tempo-opening-disclosure");
+  const receiver = new BroadcastChannel("tempo-opening-disclosure");
+  try {
+    await act(async () => {
+      const received = new Promise(resolve => { receiver.onmessage = resolve; });
+      sender.postMessage(null);
+      await received;
+    });
+  } finally { sender.close(); receiver.close(); }
+}
+
 async function componentModule(source = 'export * from "./src/opening_variants.jsx";') {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
@@ -216,6 +228,8 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       if (compared === 2) return Response.json({ ...comparisonReply, dataset: "different-dataset" });
       if (compared === 3) return Response.json({ code: "stale_gap", error: "Run Preview again." }, { status: 409 });
       if (compared === 7) return Response.json({ code: "opening_answer_withheld", error: "Reply hidden during Study." }, { status: 409 });
+      if (compared === 8) return Response.json({ ...comparisonReply, notation: { f1b5: "Bb5" },
+        evaluation: { status: "evaluated", lines: [{ first_move: "f1b5", score: {white: 10}, variation: ["f1b5", "a7a6"] }] } });
       if (compared === 4) {
         return { ok: true, json: () => new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal })) };
       }
@@ -311,6 +325,23 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.match(document.body.textContent, /Reply hidden during Study/);
     assert.doesNotMatch(document.body.textContent, /Italian plays Bc4|Ruy Lopez plays Bb5/);
     assert.equal(button("Save to Ruy Lopez"), undefined);
+
+    await act(async () => button("Preview").click());
+    await act(async () => button("Compare with Stockfish").click());
+    assert.match(document.body.textContent, /f1b5 a7a6/);
+    const sent = submitted;
+    await studyChanged();
+    assert.doesNotMatch(document.body.textContent, /f1b5 a7a6|Italian plays Bc4/);
+    assert.equal(button("Save to Ruy Lopez"), undefined);
+    assert.equal(compared, 8, "a disclosure hint never starts Stockfish");
+    await act(async () => button("Preview").click());
+    assert.deepEqual(requests.at(-1).body, { ...draft, dataset: "dataset-1" });
+    await act(async () => button("Compare with Stockfish").click());
+    await studyChanged();
+    assert.ok(pendingComparisons[3].signal.aborted);
+    await act(async () => pendingComparisons[3].resolve(Response.json(comparisonReply)));
+    assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable|Italian plays Bc4/);
+    assert.equal(submitted, sent, "no repeat delivery of the earlier Save");
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
@@ -687,6 +718,7 @@ test("variant removal confirmation stays pinned to the displayed move across dat
       assert.equal(path, "/api/coverage/variants/same-id?dataset=" + (reads === 1 ? "A" : "B"));
       if (reads === 1) return Response.json({ dataset: "A", replacements: [a] });
       if (reads === 2) return held;
+      if (reads === 4) return Response.json({ dataset: "B", withheld: true, replacements: [] });
       return Response.json({ dataset: "B", replacements: [b] });
     }
     assert.equal(path, "/api/coverage/variants/preview");
@@ -732,6 +764,18 @@ test("variant removal confirmation stays pinned to the displayed move across dat
     assert.deepEqual(saves.map(save => ({ command: save.command, address: save.draft.address })), [
       { command: "removal-3", address: authorized },
     ]);
+    assert.equal(reads, 3);
+    await studyChanged();
+    assert.ok(!button("Confirm removal"));
+    assert.ok(!button("Review removal"));
+    assert.doesNotMatch(document.body.textContent, /d4/);
+    assert.match(document.body.textContent, /hidden during your active Study/);
+    await studyChanged();
+    assert.match(document.body.textContent, /d4/);
+    assert.ok(!button("Confirm removal"));
+    assert.equal(saves.length, 1);
+    assert.equal(reads, 5);
+
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

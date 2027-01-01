@@ -131,6 +131,13 @@ export function decodeOpeningLine(body, dataset) {
 function openingReceipt(body, { version, intent, issued }) {
   const invalid = () => new Error("The opening exercise receipt was incomplete. Retry.");
   const { dataset, run, revision, action } = intent;
+  if (body?.accepted === true &&
+      ["opening_answer_withheld", "view_unavailable"].includes(body.code) &&
+      body.dataset === dataset && body.run === run && body.revision === revision &&
+      !Object.hasOwn(body, "view") && !Object.hasOwn(body, "action")) {
+    // The writer verified the exact command. Leave never needs a board.
+    return action.kind === "leave" ? null : undefined;
+  }
   if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
       body.action?.kind !== action.kind || body.action.movement !== action.movement ||
       body.action.repertoire_retry !== action.repertoire_retry ||
@@ -187,9 +194,9 @@ function openingReceipt(body, { version, intent, issued }) {
   return view;
 }
 
-async function postOpeningAction(entry) {
+async function postOpeningAction(entry, send) {
   try {
-    const body = await commandAttempt("study/opening-line", entry.intent);
+    const body = await send("study/opening-line", entry.intent);
     return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
@@ -197,20 +204,20 @@ async function postOpeningAction(entry) {
   }
 }
 
-async function deliverOpeningLeave(entry, key) {
+async function deliverOpeningLeave(entry, key, send) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
   if (!resolvedOpeningActions.has(key) && !await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
-  return settleOpeningAction(entry, key, false);
+  return settleOpeningAction(entry, key, false, send);
 }
 
-async function settleOpeningAction(entry, key, recovering) {
+async function settleOpeningAction(entry, key, recovering, send) {
   const { intent } = entry;
   if (!resolvedOpeningActions.has(key)) {
     // Recovery may have read an entry while another mount was settling it.
     if (recovering && !await hasPendingOpeningAction(intent)) return undefined;
-    resolvedOpeningActions.set(key, await postOpeningAction(entry));
+    resolvedOpeningActions.set(key, await postOpeningAction(entry, send));
   }
   const view = resolvedOpeningActions.get(key);
   if (view === staleOpeningDataset) {
@@ -224,19 +231,21 @@ async function settleOpeningAction(entry, key, recovering) {
   try {
     await resolveOpeningAction(intent);
   } catch (cause) {
+    // Keep the acknowledgement, never a previously authorized board.
+    resolvedOpeningActions.set(key, undefined);
     throw new Error("Tempo received the opening response. Retry to finish saving it.", { cause });
   }
   resolvedOpeningActions.delete(key);
   return view;
 }
 
-export async function deliverOpeningAction(entry, recovering = false, onStaleDataset) {
+export async function deliverOpeningAction(entry, recovering = false, onStaleDataset, send = commandAttempt) {
   const { dataset, run, revision, action } = entry.intent;
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key)
-      : settleOpeningAction(entry, key, recovering);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key, send)
+      : settleOpeningAction(entry, key, recovering, send);
     delivery = operation.finally(() => openingDeliveries.delete(key));
     openingDeliveries.set(key, delivery);
   }
@@ -311,26 +320,22 @@ function useGameDeparture(card, visible) {
 
 const repertoireName = value => typeof value === "string" ? value.trim() : "";
 
-function useOpeningLabel(dataset, run, overlay, issuedValue) {
-  const issued = repertoireName(issuedValue);
-  const [fallback, setFallback] = useState(null);
+function useOpeningLabel(dataset, run, overlay) {
+  const [name, setName] = useState(null);
   useEffect(() => {
-    if (issued) {
-      setFallback(null);
-      return;
-    }
-    if (overlay || fallback !== null) return;
+    if (overlay) return;
     const query = new URLSearchParams({ dataset, run });
     return visibleRead(async signal => {
+      let label = null;
       try {
-        const value = await readView("study/opening-label?" + query, signal);
-        if (!signal.aborted) setFallback(repertoireName(value));
+        label = repertoireName(await readView("study/opening-label?" + query, signal));
       } catch {
-        // The issued board and color are sufficient to practise the line.
+        // The board and color are sufficient to practise the line.
       }
-    });
-  }, [dataset, run, overlay, issued, fallback]);
-  return issued || fallback;
+      if (!signal.aborted) setName({ dataset, run, label });
+    }, undefined, { refreshOnReturn: true });
+  }, [dataset, run, overlay]);
+  return name?.dataset === dataset && name.run === run ? name.label : null;
 }
 
 export function OpeningLineBoard({
@@ -363,7 +368,7 @@ export function OpeningLineBoard({
     },
   });
   const { held, moving, animating } = motion;
-  const label = useOpeningLabel(card.dataset, line.run, overlay, line.repertoire_label);
+  const label = useOpeningLabel(card.dataset, line.run, overlay);
   const locked = held || blocked || moving || !interactive || motion.previewed;
 
   useLayoutEffect(() => {

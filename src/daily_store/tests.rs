@@ -790,13 +790,6 @@
                         _ => {}
                     }
                 }
-                if matches!((lane, writer, table_name, column_name),
-                    (Lane::AddNew, false, "opening_catalog_head", "study_label")
-                ) {
-                    // SQLite expands the reply epoch view's unused label.
-                    // The priority query itself is authorized only for card and epoch.
-                    return event.accessor == Some("current_opening_catalog_reply");
-                }
                 // SQLite expands Catalog's eligibility view even when the
                 // worker selects only its card ID. An unrelated trigger or
                 // view must not inherit the metadata read.
@@ -5994,7 +5987,7 @@
             let writes = connection.total_changes();
             assert_eq!(key.apply_with(connection, &prepared, |_, _| panic!("replayed capture"))?, accepted);
             assert_eq!(connection.total_changes(), writes);
-            Ok(accepted["id"].as_str().unwrap().to_owned())
+            Ok(accepted.id)
         };
         let latest = capture(&mut db, "00000000-0000-4000-8000-000000000001", "1. h4 d5 2. h5 *")?;
         let older = capture(&mut db, "00000000-0000-4000-8000-000000000002", "1. a4 d5 2. a5 *")?;
@@ -7825,8 +7818,22 @@
         db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
             cancel.send_replace(true);
         })));
-        assert!(capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop)).is_err());
+        let interrupted = capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop)).unwrap_err();
         assert!(*stop.borrow());
+        finish_stopping_lane(Lane::Day, interrupted)?;
+
+        // Shutdown can land after capture_before checks the signal but
+        // before SQLite runs its first VM instruction.
+        let setup = db::ReadSetup {
+            deadline: Instant::now() + READ_BUDGET,
+            cancelled: Arc::default(),
+            steps: Arc::default(),
+        };
+        let cancelled = Database::read_until(&path, Duration::ZERO, &setup, || true).unwrap_err();
+        assert_eq!(setup.steps.load(std::sync::atomic::Ordering::Relaxed), 0);
+        finish_stopping_lane(Lane::Day, cancelled)?;
+        let failed = Database::read_until(&path.with_extension("absent"), Duration::ZERO, &setup, || false).unwrap_err();
+        assert!(finish_stopping_lane(Lane::Day, failed).is_err(), "an actual open failure must survive shutdown");
         capture_before(&path, Instant::now() + READ_BUDGET, None)?;
         Ok(())
     }

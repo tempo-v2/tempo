@@ -1,5 +1,5 @@
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
-import { commandAttempt, readView } from "./api.js";
+import { additionAttempt, readWorkspaceView } from "./api.js";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { useNotifications } from "./notifications.jsx";
 
@@ -81,7 +81,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
       inFlight = true;
       try {
         if (needsDatasetCheck.current) {
-          const context = await readView("context", controller.signal);
+          const context = await readWorkspaceView("context", controller.signal, { key: path + "/context" });
           if (document.hidden || controller.signal.aborted) return;
           if (context?.dataset !== command.dataset) {
             parked = true;
@@ -91,8 +91,8 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
           }
         }
         const reply = admitted
-          ? await readView(receiptPath, controller.signal)
-          : await commandAttempt(path, command, undefined, controller.signal);
+          ? await readWorkspaceView(receiptPath, controller.signal, { key: path + "/receipt" })
+          : await additionAttempt(command, controller.signal);
         if (controller.signal.aborted) return;
         needsDatasetCheck.current = false;
         if (reply?.status === "pending") {

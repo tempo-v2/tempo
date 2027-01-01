@@ -247,3 +247,35 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     Object.assign(globalThis, previous);
   }
 });
+
+test("a discarded response retains only its own board cue until cancellation settles", async t => {
+  const { createBoardSounds } = await import("./src/sounds.js");
+  const sounds = createBoardSounds();
+  const cleanup = Promise.withResolvers();
+  let calls = 0, cancelled = 0, other = 0, stream;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (!url.endsWith("/capture.mp3")) {
+      other++;
+      return new Response(new Uint8Array(0));
+    }
+    if (++calls > 1) return new Response(new Uint8Array(0));
+    return new Response(new ReadableStream({
+      start(controller) { stream = controller; },
+      async cancel() { cancelled++; await cleanup.promise; },
+    }), {status:503});
+  });
+  try {
+    sounds.preload();
+    await new Promise(resolve => setImmediate(resolve));
+    sounds.preload();
+    assert.ok(other > 0);
+    assert.deepEqual({calls,cancelled}, {calls:1,cancelled:1});
+    cleanup.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    sounds.preload();
+    assert.equal(calls, 2);
+  } finally {
+    cleanup.resolve();
+    if (!cancelled) stream?.close();
+  }
+});

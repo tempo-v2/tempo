@@ -237,7 +237,17 @@ impl Stockfish {
         request: Request,
         cancel: impl Future<Output = ()>,
     ) -> Result<Analysis, Error> {
-        let deadline = Instant::now() + DEADLINE;
+        self.analyze_before(request, Instant::now() + DEADLINE, cancel).await
+    }
+
+    /// Carry a shorter caller budget through cache, flight, and physical search.
+    pub async fn analyze_before(
+        &self,
+        request: Request,
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        let deadline = deadline.min(Instant::now() + DEADLINE);
         let (board, search) = Search::validate(request)?;
         self.run(board, search, deadline, cancel).await
     }

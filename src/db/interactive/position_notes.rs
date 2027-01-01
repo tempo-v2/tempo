@@ -60,7 +60,10 @@ fn read_study_address(db: &mut Connection, (dataset, attempt): (String, i64)) ->
 fn answered_address(db: &Connection, dataset: &str, attempt: i64) -> Result<Key> {
     check_dataset(db, dataset)?;
     let card = study_store::answered_tactic(db, attempt)?.ok_or(Error::Missing)?;
-    let (game, ply) = catalog::tactic_origin(db, &card)?.ok_or(Error::Missing)?;
+    let catalog::TacticOrigin { game, ply, position } =
+        catalog::tactic_origin(db, &card)?.ok_or(Error::Missing)?;
+    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    crate::study_disclosure::check_opening_positions(&[position], &withheld)?;
     let key = Key { game, ply };
     key.validate()?;
     Ok(key)
@@ -241,7 +244,7 @@ mod tests {
         };
         assert_eq!(
             client
-                .get(study_address)
+                .get(&study_address)
                 .send()
                 .await?
                 .error_for_status()?
@@ -329,6 +332,61 @@ mod tests {
             .json::<Value>()
             .await?;
         assert_eq!(after, before);
+
+        // An answered attempt is an address, not a continuing grant to
+        // disclose the answer in Study. Games keeps its independent address.
+        use crate::contrast_content::{Board, Pair};
+        let board = |fen: &str, answer: &str| Board {
+            position: chess::position_id(&chess::position(fen).unwrap()),
+            fen: fen.into(), answer: answer.into(), version: "v1".into(),
+            repertoire: "book".into(), confused: false, epoch: 1, reset: 1,
+        };
+        let matching = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 9 22";
+        let different = "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2";
+        let other = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
+        let peer = Database::open(&path)?;
+        study_store::issue(&peer, None)?;
+        let mut leaks = Vec::new();
+        for (first, blocked) in [(different, false), (matching, true)] {
+            let pair = Pair {
+                id: format!("pair-{blocked}"), evidence: "issued".into(), color: "white".into(),
+                boards: [board(first, "g1f3"), board(other, "b1c3")],
+            };
+            let prompt = crate::contrast::issue(&peer, &pair)?;
+            let id = &prompt["id"];
+            for revision in 0..=2usize {
+                for (name, path, expected) in [
+                    ("address", &study_address, serde_json::to_value(&expected_address)?),
+                    ("text", &study_note, edited.clone()),
+                ] {
+                    let response = client.get(path).send().await?;
+                    if blocked && revision < 2 {
+                        if response.status().is_success() {
+                            leaks.push((revision, name));
+                        } else {
+                            assert_eq!(response.status(), StatusCode::CONFLICT);
+                            assert_eq!(response.json::<Value>().await?["code"], "opening_answer_withheld");
+                        }
+                    } else {
+                        assert_eq!(response.error_for_status()?.json::<Value>().await?, expected);
+                    }
+                }
+                let archived = client.get(format!("{game_note}?dataset={dataset}")).send().await?;
+                assert_eq!(archived.error_for_status()?.json::<Value>().await?, edited);
+                let mut command = json!({"dataset":dataset,"practice":false,"id":id,"revision":revision});
+                if revision < 2 {
+                    let fen = &prompt["boards"][revision]["fen"];
+                    let answer = &pair.boards.iter().find(|b| *fen == b.fen).unwrap().answer;
+                    command["side"] = json!(revision);
+                    command["movement"] = json!(answer);
+                } else {
+                    command["finish"] = json!(true);
+                }
+                crate::contrast::command(&peer, command, Ok(vec![]))?;
+            }
+        }
+        assert!(leaks.is_empty(), "blind Study disclosed an earlier note: {leaks:?}");
+
         service.abort();
         Ok(())
     }

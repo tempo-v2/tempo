@@ -72,10 +72,18 @@ function puzzleJournal() {
   return { indexedDB, IDBKeyRange };
 }
 
-test("mounted Tactics keeps schedule and blind game practice independent and recovers exact commands", async t => {
+test("mounted Tactics keeps schedule and blind game practice independent and recovers exact commands", t => mountedTactics(t));
+test("Practice reauthorizes a late Reveal across a peer change", t => mountedTactics(t, "reveal"));
+test("Practice reauthorizes a late Start across hide and return", t => mountedTactics(t, "start"));
+test("Game Puzzle Start keeps its exact physical slot after timeout", t => mountedTactics(t, "timeout"));
+
+test("Practice reauthorizes a late Correction across a peer change", t => mountedTactics(t, "correction"));
+test("Game Puzzle recovery keeps its Move slot across remount", t => mountedTactics(t, "recovery"));
+
+async function mountedTactics(t, race) {
   const { outputFiles: [bundle] } = await build({
     stdin: {
-      contents: `export { Tactics } from "./src/library.jsx";
+      contents: `export { readWorkspaceView } from "./src/api.js"; export { Tactics } from "./src/library.jsx";
                  export { Notifications } from "./src/notifications.jsx";`,
       resolveDir: fileURLToPath(new URL(".", import.meta.url)),
     },
@@ -147,7 +155,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let releaseUnrelated;
     let holdSavedStart = null;
     let releaseSavedStart;
-    let restoreFailures = 0;
+    let restoreFailures = 0, startReceipt = null;
     let pendingGameCorrection = false;
     let loseGameCorrectionReply = false;
     let holdTargetStart = false;
@@ -165,8 +173,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let randomEntry = null;
     const draws = () => requests.filter(request => request.path.startsWith(randomPath));
     let candidates = [];
-    let stalePuzzle = false;
+    let stalePuzzle = false, withheld = false, demoBlocked = false;
     let failMotifList = false;
+    let heldPlay, delayedStart, delayedReveal, delayedCorrection;
     let holdCursor = false;
     let loseCursorStart = false;
     let releaseCursor;
@@ -222,7 +231,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
         case "/api/tactics":
           return Response.json([{ id: "personal-tactic", name: "Saved personal puzzle" }]);
         case "/api/tactics/game-puzzles/start":
+          if (delayedStart) return { ok:true, json: () => delayedStart.promise };
           assert.equal(body.practice, true);
+          if (startReceipt) return Response.json({dataset, play:73, request:body.request, accepted:true, code:startReceipt});
           if (stalePuzzle) return Response.json({ code: "puzzle_changed" }, { status: 409 });
           if (loseCursorStart) {
             loseCursorStart = false;
@@ -244,10 +255,16 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           if (holdFirstStart) return new Promise(resolve => { releaseFirstStart = () => resolve(Response.json(gameView)); });
           return Response.json(gameView);
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
+          if (demoBlocked) return Response.json({code:"opening_answer_withheld"}, {status:409});
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
             : { gain: 4, moves: ["d1d5", "e6d5"] });
-        case "/api/tactics/plays/74": return Response.json(exchangeView);
+        case "/api/tactics/plays/74":
+          if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
+          return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
+            solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, payoff: true });
         case "/api/tactics/plays/73":
+          if (heldPlay) return { ok: true, json: () => heldPlay.promise };
+          if (withheld) return Response.json({code:"opening_answer_withheld", error:"Finish Study"}, {status:409});
           if (restoreSolved) return Response.json(solved);
           if (restoreCorrected) return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
             solution: solved.solution, correction: { step: 1, fen: solved.fen, guide: null, last_move: "f7g7" } });
@@ -259,6 +276,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             solution: { fen: gameView.fen, moves: ["f7g7"] },
             correction: { step: 0, fen: gameView.fen, guide: "f7g7", last_move: null } } : gameView);
         case "/api/tactics/plays/correction":
+          if (delayedCorrection) return {ok:true, json: () => delayedCorrection.promise};
           pendingGameCorrection = false;
           return Response.json({ step: 1, guide: null, last_move: "f7g7", fen: solved.fen,
             playback: { before: gameView.fen, moves: ["f7g7"] } });
@@ -278,6 +296,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
               legal: [], result: { rating: "Again" }, solution: { fen: board.fen(), moves: ["f7g7"] },
               before_fen: board.fen() });
           }
+          if (body.play === 74 && delayedReveal) return {ok:true, json: () => delayedReveal.promise};
+          if (body.play === 74 && withheld) return Response.json({dataset, play:74, step:body.step,
+            accepted:true, code:"opening_answer_withheld"});
           if (body.play === 74) return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
             solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, before_fen: exchangeBoard.fen(), payoff: true });
           if (loseGameCorrectionReply) {
@@ -434,6 +455,78 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.match(document.body.textContent, /Archive was scanned with an earlier detector/);
     assert.ok(button("Scan archive"));
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
+    async function peerChanged() {
+      const peer = new BroadcastChannel("tempo-opening-disclosure");
+      const observed = new BroadcastChannel("tempo-opening-disclosure");
+      try {
+        await act(async () => new Promise(resolve => {
+          observed.onmessage = resolve;
+          peer.postMessage(null);
+        }));
+      } finally { peer.close(); observed.close(); }
+    }
+    if (race === "correction") {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      pendingGameCorrection = true;
+      await click("Game puzzleMove 42022-01-01Practice →");
+      await click("Reveal answer");
+      await tick(3000);
+      assert.match(document.body.textContent, /Correct the move: Qg7/);
+      delayedCorrection = Promise.withResolvers();
+      await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "f7g7"));
+      await tick(10);
+      const corrections = () => requests.filter(request => request.path.endsWith("/plays/correction"));
+      assert.equal(corrections().length, 1);
+      withheld = true;
+      await peerChanged();
+      await flush();
+      await act(async () => delayedCorrection.resolve({ step:1, guide:null, last_move:"f7g7", fen:solved.fen,
+        playback:{before:gameView.fen,moves:["f7g7"]} }));
+      await tick(2000);
+      assert.equal(document.querySelector('[aria-label="Interactive chessboard"]'), null);
+      assert.match(document.body.textContent, /Finish the active Study/);
+      withheld = false;
+      restoreCorrected = true;
+      await peerChanged();
+      await tick(2000);
+      assert.ok(button("View source game"));
+      assert.equal(corrections().length, 1);
+      return;
+    }
+    if (race === "timeout" || race === "start") {
+      const starts = () => requests.filter(request => request.path.endsWith("/game-puzzles/start"));
+      delayedStart = Promise.withResolvers();
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      await click("Game puzzleMove 42022-01-01Practice →");
+      assert.equal(starts().length, 1);
+      if (race === "timeout") {
+        await act(async () => t.mock.timers.tick(5001));
+        await click("Retry");
+        const outstanding = starts().length;
+        await act(async () => delayedStart.resolve(gameView));
+        assert.equal(outstanding, 1, "one unresolved physical Start per request");
+        assert.equal(button("Reveal answer"), undefined, "late delivery cannot select a board");
+        delayedStart = null;
+        await click("Retry");
+        assert.deepEqual(starts().map(entry => entry.body.request), Array(2).fill(starts()[0].body.request));
+        assert.ok(button("Reveal answer"));
+      } else {
+        withheld = true;
+        await visibility(true);
+        await visibility(false);
+        await act(async () => delayedStart.resolve(solved));
+        await flush();
+        assert.doesNotMatch(document.body.textContent, /Qg7/);
+        assert.match(document.body.textContent, /Finish the active Study/);
+        restoreSolved = true;
+        withheld = false;
+        await visibility(false);
+        await flush();
+        assert.match(document.body.textContent, /Qg7/);
+        assert.equal(starts().length, 1);
+      }
+      return;
+    }
     await click("Game puzzleMove 42022-01-01Practice →");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.ok(button("Reveal answer"));
@@ -551,10 +644,48 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === following.puzzle && request.body.revision === following.revision),
       "a held unrelated move cannot block an exact jump");
+    if (race === "recovery") {
+      const moves = () => requests.filter(request => request.path.endsWith("/plays/move") && request.body.play === 999);
+      await act(async () => root.render(null));
+      await renderJump(false);
+      await flush();
+      const count = moves().length;
+      await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
+      assert.equal(count, 1, "one physical saved Move after remount");
+      assert.ok(button("Reveal answer"), "a parked sweep leaves the selected play available");
+      return;
+    }
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
     holdUnrelated = false;
     assert.ok(!requests.some(request => request.path === "/api/tactics/plays/73"));
+    if (race === "reveal") {
+      delayedReveal = Promise.withResolvers();
+      await click("Reveal answer");
+      withheld = true;
+      await peerChanged();
+      await act(async () => delayedReveal.resolve({ ...exchangeView, legal: [], result: { rating: "Again" },
+        solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, before_fen: exchangeBoard.fen(), payoff: true }));
+      await flush();
+      assert.doesNotMatch(document.body.textContent, /Rxd5/);
+      assert.match(document.body.textContent, /Finish the active Study/);
+      assert.ok(requests.some(request => request.path.endsWith("/plays/74")));
+      assert.ok(!requests.some(request => request.path.includes("/move-glyphs/puzzle/74")));
+      withheld = false;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      await flush();
+      assert.match(document.body.textContent, /Rxd5/);
+      assert.equal(requests.filter(request => request.path.endsWith("/plays/move") && request.body.play === 74).length, 1);
+      return;
+    }
+    withheld = true;
     await click("Reveal answer");
+    await flush();
+    assert.match(document.body.textContent, /Finish the active Study/);
+    assert.doesNotMatch(document.body.textContent, /Rxd5/);
+    withheld = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await flush();
+    assert.equal(requests.filter(request => request.path.endsWith("/plays/move") && request.body.play === 74).length, 1);
     assert.ok(!requests.some(request => request.path.includes("/demonstrations/")));
     let hidden = true;
     Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -568,21 +699,39 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       const last = document.querySelector('[aria-label="Last position"]');
       assert.ok(last && !last.disabled);
       await act(async () => last.click());
-      await renderJump(true);
       assert.match(document.querySelector('[aria-label="Solution review"]').textContent, /exd5/);
+      await renderJump(true);
+      assert.doesNotMatch(document.body.textContent, /Winning exchange/);
       assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 1);
+      await renderJump(false);
+      for (demoBlocked of [true, false]) {
+        await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+        await flush();
+        assert.equal(document.body.textContent.includes("Winning exchange"), !demoBlocked);
+        assert.ok(document.body.textContent.includes("Rxd5"));
+      }
+      const moves = () => requests.filter(request => request.path.endsWith("/plays/move")).length;
+      const sent = moves();
+      for (withheld of [true, false]) {
+        await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+        await flush();
+        assert.equal(document.body.textContent.includes("Winning exchange"), !withheld);
+        assert.equal(document.body.textContent.includes("Rxd5"), !withheld);
+        assert.equal(moves(), sent);
+      }
     } finally {
       delete document.hidden;
     }
 
     await act(async () => root.render(null));
     storage.removeItem("tempo.game-puzzle-play." + dataset);
+    requests.splice(0);
     alternativeFinish = true;
     await renderJump(false);
     await flush();
     await click("Review solution");
     await flush();
-    assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 2);
+    assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 1);
     const alternativeReplay = document.querySelector('[aria-label="Solution review"]');
     assert.match(alternativeReplay.textContent, /Nxd5/);
     assert.doesNotMatch(alternativeReplay.textContent, /Rxd5/);
@@ -629,9 +778,35 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       request.body.puzzle === firstPuzzle.puzzle), "the selected row starts while unrelated recovery is held");
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
 
+    await click("Back to game puzzles");
+    requests.splice(0);
+    startReceipt = "opening_answer_withheld";
+    withheld = true;
+    await act(async () => document.querySelector(".puzzle-row").click());
+    await flush();
+    assert.ok(button("Retry saved play"), "accepted Start with a hidden view retries only the play");
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).play, 73);
+    assert.equal(button("Reveal answer"), undefined);
+    await act(async () => root.render(null));
+    withheld = false;
+    startReceipt = null;
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, { sounds }))));
+    await flush();
+    await click("From your games");
+    assert.ok(button("Reveal answer"));
+    assert.equal(requests.filter(r => r.path === "/api/tactics/game-puzzles/start").length, 1);
+    assert.equal(requests.filter(r => r.path === "/api/tactics/plays/73").length, 2);
+
     // An accepted play pointer uses a distinct addressed restore and retry.
     await act(async () => root.render(null));
     globals.indexedDB.clear();
+    // Another mounted view has cancelled this play, but its decoder is still running.
+    heldPlay = Promise.withResolvers();
+    const oldPlay = new AbortController();
+    const cancelledPlay = module.exports.readWorkspaceView("tactics/plays/73", oldPlay.signal, { key: "tactics/plays" });
+    await flush();
+    oldPlay.abort();
+    await assert.rejects(cancelledPlay, { name: "AbortError" });
     restoreFailures = 2;
     storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: firstPuzzle }));
     requests.splice(0);
@@ -640,6 +815,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     }))));
     await flush();
     await click("From your games");
+    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/73").length, 0,
+      "a game restore must wait for the previous play decoder");
+    await act(async () => { heldPlay.resolve(gameView); heldPlay = null; });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
     assert.ok(button("Retry saved play"), "a failed restore exposes its exact retry independently");
     await click("Retry saved play");
@@ -649,27 +827,31 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       "restoring an accepted play never creates a new Start");
 
     // Start was accepted but the tab closed before saving its play pointer.
-    await act(async () => root.render(null));
-    storage.removeItem("tempo.game-puzzle-play." + dataset);
-    globals.indexedDB.clear();
-    const drill = new URLSearchParams({ dataset, motif: "Mate in 1", piece: "queen",
-      from: "2021-12-01", through: "2022-02-01" }).toString();
-    const intent = { dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision,
-      practice: true, misses_only: true, request: crypto.randomUUID() };
-    globals.indexedDB.seed(["game-puzzles", dataset, "start", intent.request],
-      { kind: "start", entry: { ...firstPuzzle, drill }, intent });
-    requests.splice(0);
-    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
-      sounds, openGame: (...args) => opened.push(args),
-    }))));
-    await flush();
-    await click("From your games");
-    assert.deepEqual(requests.filter(r => r.path.endsWith("/start")).map(r => r.body), [intent]);
-    await click("Reveal answer");
-    assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
-    await click("Next puzzle");
-    assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
-    assert.ok(!("misses_only" in requests.at(-1).body));
+    for (startReceipt of [null, "view_unavailable"]) {
+      await act(async () => root.render(null));
+      storage.removeItem("tempo.game-puzzle-play." + dataset);
+      globals.indexedDB.clear();
+      const drill = new URLSearchParams({ dataset, motif: "Mate in 1", piece: "queen",
+        from: "2021-12-01", through: "2022-02-01" }).toString();
+      const intent = { dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision,
+        practice: true, misses_only: true, request: crypto.randomUUID() };
+      globals.indexedDB.seed(["game-puzzles", dataset, "start", intent.request],
+        { kind: "start", entry: { ...firstPuzzle, drill }, intent });
+      requests.splice(0);
+      await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+        sounds, openGame: (...args) => opened.push(args),
+      }))));
+      await flush();
+      await click("From your games");
+      assert.deepEqual(requests.filter(r => r.path.endsWith("/start")).map(r => r.body), [intent]);
+      assert.equal(requests.filter(r => r.path === "/api/tactics/plays/73").length, startReceipt ? 1 : 0);
+      startReceipt = null;
+      await click("Reveal answer");
+      assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
+      await click("Next puzzle");
+      assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
+      assert.ok(!("misses_only" in requests.at(-1).body));
+    }
 
     // Start IDs from the v1 journal remain immutable and recover independently.
     // A held, unrelated pending Start cannot block a selected exact target or
@@ -839,9 +1021,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await flush();
     await click("View period opportunities");
     await act(async () => document.querySelector(".trend-game").click());
-    assert.deepEqual(opportunities, [{ id: firstPuzzle.game, dataset, ply: firstPuzzle.ply, played: "f7f6",
+    const report = opportunities[0].report;
+    assert.deepEqual(opportunities, [{ id: firstPuzzle.game, dataset, ply: firstPuzzle.ply, report }]);
+    assert.deepEqual(report.read().data.rows, [{ id: firstPuzzle.game, ply: firstPuzzle.ply, played: "f7f6",
       motif: "Mate", trendOutcome: "Missed", movement: "f7g7", continuation: ["f7g7"] }]);
     await click("Practise recommended set");
+    assert.equal(report.read(), null, "a retained opportunity has no report after the last consumer leaves");
     shuffle.mock.restore();
     assert.equal(starts().length, 1);
     assert.equal(starts()[0].body.puzzle, firstPuzzle.puzzle);
@@ -851,7 +1036,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Pause set");
     await act(async () => root.render(null));
     await dashboard();
+    withheld = true;
     await click("Resume practice set");
+    assert.match(document.body.textContent, /Finish Study/);
+    assert.equal(button("Reveal answer"), undefined);
+    withheld = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await flush();
     assert.equal(starts().length, 1, "a saved play is loaded by identity");
     assert.ok(requests.some(request => request.path === "/api/tactics/plays/73"));
     await click("Reveal answer");
@@ -929,6 +1120,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(draws().length, 4);
     await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "f7g7"));
     await tick(10);
+    restoreCorrected = true; // The visibility poll reads the just-accepted correction.
     await tick(800);
     await tick(700);
     assert.ok(button("View source game"));
@@ -942,6 +1134,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(draws().length, 4);
     await tick(1);
     assert.equal(draws().length, 5);
+    restoreCorrected = false;
     await solve();
     await click("Back to dashboard");
     await tick(3000);
@@ -997,6 +1190,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("From your games");
     await click("Game puzzleMove 42022-01-01Practice →");
     await solve();
+    restoreSolved = true; // Keep the same play settled during the five-second visible check.
     const beforeSolve = starts().length;
     const retainedPredecessor = storage.getItem(playKey);
     await tick(1300);
@@ -1021,7 +1215,6 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     // Simulate interruption between the successor journal write and clearing
     // the previous tab pointer. Both records survive together.
     storage.setItem(playKey, retainedPredecessor);
-    restoreSolved = true;
     await dashboard();
     await click("From your games");
     await tick(2000);
@@ -1153,4 +1346,4 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       else delete globalThis[name];
     }
   }
-});
+}

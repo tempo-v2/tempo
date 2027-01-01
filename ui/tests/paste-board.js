@@ -35,7 +35,7 @@ test("mounted paste review allows free branches and discards a late evaluation",
   const {Component, root, document, window, storage} = await mountGames(t);
   const calls = [];
   const lookups = [], analysis = [];
-  let release, repeated, withheld = false;
+  let release, repeated, command, withheld = false;
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/context") return Response.json({dataset:"demo"});
@@ -58,12 +58,14 @@ test("mounted paste review allows free branches and discards a late evaluation",
       return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: body.response ? ["e2e4"] : [] });
     }
     if(path==="/api/games/review/start") {
+      command = JSON.parse(options.body).command;
       assert.deepEqual(JSON.parse(options.body).moves,["d2d4","d7d5","c2c4"]);
       return new Promise(resolve=>{release=()=>resolve(Response.json({command:JSON.parse(options.body).command,state:"complete",records:[{done:true}]}));});
     }
+    if (path === "/api/games/review/status") return Response.json({ command, state: "complete", records: [{done:true}] });
     throw new Error(path);
   });
-  await act(async()=>root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
+  await act(async()=>root.render(createElement(Component,{dataset:"demo",sounds:{play(){},cancel(){}}})));
   const tap = label => act(async()=>[...document.querySelectorAll("button")].find(b=>b.textContent===label).click());
   await tap("Review a game");
   const field=document.querySelector("textarea");
@@ -92,6 +94,11 @@ test("mounted paste review allows free branches and discards a late evaluation",
     document.dispatchEvent(new window.Event("visibilitychange"));
   });
   assert.doesNotMatch(document.body.textContent, /In book e4/);
+  assert.ok(document.querySelector('[aria-label="Game moves"]'));
+  assert.match(document.body.textContent, /Checking report/);
+  assert.ok(![...document.querySelectorAll("button")].some(b => b.textContent === "Show repertoire moves"));
+  await act(async () => release());
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("Show repertoire moves");
   assert.match(document.body.textContent, /unavailable/i);
   assert.doesNotMatch(document.body.textContent, /In book e4/);
@@ -113,8 +120,7 @@ test("mounted paste review allows free branches and discards a late evaluation",
   assert.match(document.body.textContent, /Hide analysis/);
   assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
-  await act(async()=>release());
-  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(2).fill("/api/games/preview")]);
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start","/api/games/preview","/api/games/review/status","/api/games/preview"]);
   assert.deepEqual(lookups, Array(2).fill({revision:"v1",ply:0}));
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 

@@ -11,6 +11,24 @@ import { createRoot } from "react-dom/client";
 import { retainContinuation, settleLineSave } from "./src/opening_continuation.js";
 import { arrowGeometry, annotateMistake, exerciseMarkingLimit, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
+import { selectionAttempt, commandAttempt } from "./src/api.js";
+
+function disclosureChannels(t) {
+  const listeners = new Set();
+  const original = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    constructor(name) { this.name = name; listeners.add(this); }
+    postMessage(data) {
+      for (const peer of listeners) if (peer !== this && peer.name === this.name) peer.onmessage?.({ data });
+    }
+    close() { listeners.delete(this); }
+  };
+  t.after(() => {
+    globalThis.BroadcastChannel = original;
+    assert.equal(listeners.size, 0);
+  });
+}
+
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
 
@@ -131,7 +149,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], externalTrim: "mount" },
     { label: "Browse analysis retains the branch deletion action", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteAnalysis: true },
-    { label: "saved move arrows disappear when Study becomes active while hidden", dataset: "A",
+    { label: "saved move arrows disappear when Study becomes active in visible and hidden tabs", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], hiddenOptions: true },
     { label: "SAN buttons respect the route limit after a transposition", dataset: "A",
       moves: Array(256).fill(["g1f3", "g8f6", "f3g1", "f6g8"]).flat(),
@@ -165,6 +183,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const { window, document } = parseHTML("<html><body><main></main></body></html>");
       t.after(installBoardGeometry(window));
       window.matchMedia = () => ({ matches: true });
+      disclosureChannels(t);
       let hidden = false;
       Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
       const storageKey = "tempo-opening-browser";
@@ -219,6 +238,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       let finishTrim;
       let trimAccepted = externalTrim === "mount";
       const bookReads = [];
+      let heldRefresh;
       let studyActive = Boolean(repliesWithheld);
       let bookFailure = null;
       const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
@@ -254,6 +274,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           const query = Object.fromEntries(new URL(path, "https://tempo.test").searchParams);
           return Response.json({ ...query, revision: 0, note: { text: "", shapes: [] } });
         }
+        if (["/api/study/next", "/api/study/opening-line"].includes(path)) return Response.json({});
         if (path === "/api/study/mistake") {
           const command = JSON.parse(request.body);
           assert.equal(command.browse.movement, "g1f3");
@@ -265,6 +286,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         if (path === "/api/openings/browse") {
           const input = JSON.parse(request.body);
           bookReads.push(input);
+          if (heldRefresh) { heldRefresh.signal = request.signal; return heldRefresh.promise; }
           if (transfer) return heldBook.promise;
           if (bookFailure === "transport") {
             return Response.json({ error: "Book lookup unavailable." }, { status: 502 });
@@ -622,6 +644,29 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             assert.doesNotMatch(document.body.textContent, /Moves deleted from/);
             assert.deepEqual(editCommands, []);
           } else if (hiddenOptions) {
+            heldRefresh = Promise.withResolvers();
+            await act(async () => { await selectionAttempt("study/next", {}); });
+            assert.deepEqual(options(), [], "visible Browse revokes before refresh");
+            assert.equal(await arrows(), 0);
+            await waitForBook(2);
+            const stale = heldRefresh;
+            heldRefresh = null;
+            studyActive = true;
+            await act(async () => { await selectionAttempt("study/next", {}); });
+            assert.equal(stale.signal.aborted, true);
+            await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+            assert.equal(bookReads.length, 2, "the aborted refresh still holds its slot");
+            assert.deepEqual(options(), []);
+            await act(async () => stale.resolve(Response.json({ kind: "page", disclosure_basis: "old",
+              books: [{ repertoire: savedBook, next: ["g1f3"], matched: 2, in_book: true }] })));
+            await waitForBook(3);
+            assert.deepEqual(options(), []);
+            assert.match(document.body.textContent, /Saved replies are hidden/);
+            assert.deepEqual(played(), san);
+            studyActive = false;
+            await act(async () => { await commandAttempt("study/opening-line", {}); });
+            await waitForBook(4);
+            assert.deepEqual(options(), ["Nf3", "Bc4"]);
             hidden = true;
             await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
             assert.equal(await arrows(), 0);
@@ -629,7 +674,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             hidden = false;
             await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
             await act(async () => confirmProfile(Response.json({ dataset })));
-            await waitForBook(2);
+            await waitForBook(5);
             assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
             assert.deepEqual(options(), []);
             assert.equal(await arrows(), 0);
@@ -877,8 +922,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const renameReads = [];
   let switchAfterRename = false;
   let foreignSavedLinePage = false;
+  disclosureChannels(t);
+  let heldList;
   let withheldSavedLinePage = false;
   let savedLineBasis = "first disclosure";
+  let legacyAllowed = true;
   let savedLineRevision = 3;
   let nestedSavedLineReads = 0;
   let changedSavedLinePage = false;
@@ -916,6 +964,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
+      case "/api/openings/consistency/disclosure": return Response.json({ dataset, disclosure_basis: savedLineBasis, legacy_drafts_allowed: legacyAllowed });
+      case "/api/study/next":
+      case "/api/study/opening-line": return Response.json({});
       case "/api/spar": return Response.json({ lines: [], games: [] });
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
@@ -1011,6 +1062,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const after = url.searchParams.get("after");
         const basis = url.searchParams.get("disclosure_basis");
         savedLineReads.push({ expected, after, basis });
+        if (heldList && (!heldList.after || heldList.after === after)) { heldList.signal = request.signal; return heldList.promise; }
         if (expected !== dataset) return staleFeedback();
         if (foreignSavedLinePage) return Response.json({ kind: "page", disclosure_basis: savedLineBasis,
           rows: [{ dataset: "B", id: "foreign", name: "Foreign saved line" }] });
@@ -1110,7 +1162,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
           if (expected !== dataset || staleFeedbackRead === "comparison read") return staleFeedback();
         }
         return Response.json({ game: "pattern-game", repertoire: "saved", learner_color: "white",
-          state: "not_compared", current: false, revision: 7, generation: 4 });
+          state: "not_compared", current: false, revision: 7, generation: 4, legacy_only: true });
       }
       case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
       case "/api/games/jobs": return Response.json([]);
@@ -1289,6 +1341,19 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(session.has(legacyKey), false, "resuming A migrates its own legacy parked draft");
     assert.deepEqual(JSON.parse(session.get(parkedA)).saveRequest, pending.saveRequest);
     assert.equal(local.get(journalKey), JSON.stringify(pending));
+    const priorDeliveries = deliveries.length;
+    const peer = new BroadcastChannel("tempo-opening-disclosure");
+    try {
+      legacyAllowed = false;
+      await act(async () => peer.postMessage(null));
+      assert.equal(Boolean(button("Undo")), false, "predecessor moves stay concealed during blind Study");
+      assert.ok(button("Retry save") && !button("Retry save").disabled);
+      assert.equal(local.get(journalKey), JSON.stringify(pending));
+      legacyAllowed = true;
+      await act(async () => peer.postMessage(null));
+      assert.ok(button("Undo"), "legacy draft restored in place");
+      assert.equal(deliveries.length, priorDeliveries);
+    } finally { peer.close(); }
 
     await submit("Retry save");
     assert.deepEqual(deliveries.at(-1), pending.saveRequest);
@@ -1309,6 +1374,38 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(deliveries.at(-1).dataset, "A");
     assert.notEqual(deliveries.at(-1).request, pending.saveRequest.request);
     assert.deepEqual(deliveries.at(-1).route.moves, ["a2a3"], "reload keeps the edited line for the next delivery");
+
+    // Older game drafts could originate from a tactical recommendation.
+    // Keep the Save retrievable even while the historical line is concealed.
+    const deliveryCount = deliveries.length;
+    for (const old of [true, false]) {
+      await act(async () => root.unmount());
+      const gameDraft = { ...pending, source: "game", continuationId: "game-draft",
+        ...(old ? {} : { analysisRef: null }) };
+      local.set(journalKey, JSON.stringify(gameDraft));
+      session.set(parkedA, JSON.stringify(gameDraft));
+      session.set(legacyKey + ":last", "A");
+      legacyAllowed = false;
+      await mount();
+      await click("Resume line draft");
+      const retained = () => document.querySelector('[aria-label="Retained library draft"]');
+      assert.equal(Boolean(retained()), old, "only an unbound predecessor game draft needs conservative authorization");
+      assert.ok(button("Retry save") && !button("Retry save").disabled, "retry the original game command");
+      assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, pending.saveRequest);
+      if (old) {
+        const sender = new BroadcastChannel("tempo-opening-disclosure");
+        try {
+          legacyAllowed = true;
+          await act(async () => sender.postMessage(null));
+          assert.ok(!retained(), "restore the legacy game draft when allowed");
+          legacyAllowed = false;
+          await act(async () => sender.postMessage(null));
+          assert.ok(retained(), "withdraw the retained game draft on a later peer transition");
+        } finally { sender.close(); }
+      }
+      assert.equal(deliveries.length, deliveryCount);
+    }
+    legacyAllowed = true;
 
     // The receipt may settle the journal before a tab writes new session state.
     const replaced = { ...aDraft, replacementSaved: true, replacementEntry: null };
@@ -1375,6 +1472,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     ]);
     assert.match(document.body.textContent, /Opponent played an uncovered reply/);
     await openComparison();
+    assert.match(document.body.textContent, /No saved comparison/);
+    assert.doesNotMatch(document.body.textContent, /Earlier mismatch/);
     assert.deepEqual(feedbackRequests.at(-1), { operation: "comparison read", dataset: "A" });
     assert.equal(feedbackRequests.length, 3);
     dataset = "B";
@@ -1658,9 +1757,67 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Discard line draft");
     await click("A saved line 0");
     assert.ok(button("Analyze position"), "a disclosed replay is selected");
+    heldList = Promise.withResolvers();
+    await click("Load more");
+    const oldList = heldList;
+    const pendingPageCount = savedLineReads.length;
+    heldList = null;
+    withheldSavedLinePage = true;
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(Boolean(button("Analyze position")), false, "visible Library closes the saved replay");
+    assert.equal(oldList.signal.aborted, true);
+    assert.equal(savedLineReads.length, pendingPageCount, "refresh waits for the aborted append");
+    await act(async () => oldList.resolve(Response.json({ kind: "page", disclosure_basis: savedLineBasis,
+      rows: [{ dataset, id: "stale", name: "Stale saved line" }] })));
+    assert.doesNotMatch(document.body.textContent, /A saved line 0|Stale saved line/);
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    withheldSavedLinePage = false;
+    const schedule = globalThis.setTimeout;
+    // Library and a visible workspace each own a disclosure observation.
+    const polls = new Map();
+    const cancel = globalThis.clearTimeout;
+    const cancellations = t.mock.method(globalThis, "clearTimeout", timer => {
+      polls.delete(timer);
+      cancel(timer);
+    });
+    const timers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+      const timer = schedule(callback, delay, ...args);
+      if (delay === 5000) polls.set(timer, callback);
+      return timer;
+    });
+    async function poll() {
+      const pending = [...polls];
+      polls.clear();
+      for (const [timer, callback] of pending) {
+        clearTimeout(timer);
+        await callback();
+      }
+    }
+    await act(async () => { await commandAttempt("study/opening-line", {}); });
+    await click("A saved line 0");
+    await click("Analyze position");
+    assert.ok(button("Back to saved line"));
+    withheldSavedLinePage = true;
+    await act(async () => poll());
+    assert.equal(Boolean(button("Back to saved line")), false, "a missed notification cannot leave saved analysis open");
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    withheldSavedLinePage = false;
+    await act(async () => poll());
+    await click("A saved line 0");
+    await click("Analyze position");
+    withheldSavedLinePage = true;
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(Boolean(button("Back to saved line")), false, "Study revokes retained analysis");
+    withheldSavedLinePage = false;
+    await act(async () => { await commandAttempt("study/opening-line", {}); });
+    await click("A saved line 0");
     await click("Load more");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: "first disclosure" });
     assert.match(document.body.textContent, /Page 1 of 10/, "the stable basis keeps both loaded pages");
+    await act(async () => poll());
+    timers.mock.restore();
+    cancellations.mock.restore();
+    assert.match(document.body.textContent, /Page 1 of 10/, "a periodic authorization check preserves later pages");
     savedLineBasis = "next disclosure";
     await click("Load more");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-199", basis: "first disclosure" });
@@ -1759,6 +1916,29 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       textarea.value = "1. e4 e5 2. Nf3";
       textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
+    const editPaste = () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      return textarea?.value || textarea?.defaultValue;
+    };
+    heldList = Promise.withResolvers();
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(document.querySelector("textarea"), null, "the draft is private during a Study recheck");
+    const recheck = heldList;
+    heldList = null;
+    await act(async () => recheck.resolve(Response.json({ kind: "page", disclosure_basis: savedLineBasis,
+      rows: [{ dataset, id: "line-0", name: "A saved line 0", repertoire_id: "saved",
+        color: "white", start_at: 0, revision: savedLineRevision, route: gameRoute }] })));
+    assert.equal(editPaste(), "1. e4 e5 2. Nf3",
+      "an unrelated Study notification cannot discard a saved-line edit");
+    withheldSavedLinePage = true;
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(document.querySelector("textarea"), null, "a withheld line keeps the edit private");
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/);
+    withheldSavedLinePage = false;
+    await act(async () => { await commandAttempt("study/opening-line", {}); });
+    assert.equal(editPaste(), "1. e4 e5 2. Nf3",
+      "the exact draft resumes after settlement");
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
     assert.equal(document.querySelector("textarea"), null, "saved edit is undisclosed while hidden");
@@ -1784,9 +1964,20 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await act(async () => document.querySelector(".analysis-pgn a").click());
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const obsolete = heldList = Promise.withResolvers();
+    obsolete.after = "line-99";
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(obsolete.signal);
+    heldList = null;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(obsolete.signal.aborted);
     const laterReadStart = savedLineReads.length;
     libraryHidden = false;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(savedLineReads.length, laterReadStart, "retained analysis and list refresh share one slot");
+    await act(async () => obsolete.resolve(Response.json({ kind: "changed" })));
     assert.ok(document.querySelector(".analysis-pgn textarea"), "later-page analysis is restored from its exact bounded page");
     assert.deepEqual(savedLineReads.slice(laterReadStart), [
       { expected: "A", after: null, basis: "" },
@@ -2468,6 +2659,31 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(nameField().value, "My analysis");
     await submit("Add line");
     assert.equal(deliveries.at(-1).name, "My analysis");
+    await openLibrary();
+    await click("View saved lines");
+    await click("A saved line 0");
+    await click("Analyze position");
+    await click("Add analysis line to repertoire");
+    const savedPeer = new BroadcastChannel("tempo-opening-disclosure");
+    try {
+      const priorName = nameField().value;
+      assert.ok(priorName.includes("Nf3"));
+      const before = deliveries.length;
+      legacyAllowed = false;
+      withheldSavedLinePage = true;
+      savedLineBasis = "protected saved line";
+      await act(async () => savedPeer.postMessage(null));
+      assert.equal(Boolean(button("Undo")), false, "server analysis cannot become an independent draft");
+      assert.equal(Boolean(button("Add line")), false);
+      assert.ok(session.has(parkedA), "draft is retained during concealment");
+      withheldSavedLinePage = false;
+      savedLineBasis = "unrelated blind exercise";
+      await act(async () => savedPeer.postMessage(null));
+      assert.equal(nameField().value, priorName, "a fresh addressed line is sufficient under unrelated protection");
+      assert.equal(deliveries.length, before);
+      legacyAllowed = true;
+    } finally { savedPeer.close(); }
+    await click("Back to analysis");
     await openLibrary();
     await click("View saved lines");
     await click("A saved line 0");

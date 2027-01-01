@@ -196,12 +196,12 @@ fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<
         _: u32, context: *mut c_void, _: *mut c_void, sql: *mut c_void,
     ) -> i32 {
         let sql = unsafe { CStr::from_ptr(sql.cast()) }.to_string_lossy();
-        if sql.contains("study_label") {
-            let counts = unsafe { &mut *context.cast::<(usize, usize)>() };
+        let counts = unsafe { &mut *context.cast::<(usize, usize)>() };
+        if sql.contains("published.epoch") && sql.contains("answer_version") && sql.contains("fen") {
             counts.0 += 1;
-            if !sql.contains("answer_version") || !sql.contains("fen") {
-                counts.1 += 1;
-            }
+        }
+        if sql.contains("study_label") || sql.contains("issued_repertoire_label") {
+            counts.1 += 1;
         }
         0
     }
@@ -215,7 +215,7 @@ fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<
         ffi::sqlite3_trace_v2(fixture.db.handle(), 0, None, std::ptr::null_mut());
     }
     let first = issued?;
-    assert_eq!(counts, (2, 0), "each scheduled target uses its required lookup for the label");
+    assert_eq!(counts, (2, 0), "only scheduled reply facts may be projected");
     let run = first["opening"]["run"].clone();
     assert_eq!(fixture.charged()?, 0);
     let c3 = fixture.reach_c3(first)?;

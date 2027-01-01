@@ -253,6 +253,16 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   });
   const root = createRoot(document.querySelector("main"));
   t.after(() => act(() => root.unmount()));
+  const listeners = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    constructor() { listeners.add(this); }
+    close() { listeners.delete(this); }
+  };
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  const hint = () => act(async () => { for (const channel of [...listeners]) channel.onmessage?.({}); });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let blind = false;
   const posts = [];
   const snapshot = { notes: [{ fen: start, movement: "a2a3", note: { shapes: [], text: "Old" }, revision: 3 }] };
   const previews = [];
@@ -263,6 +273,7 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
     const command = JSON.parse(init.body);
     if (path === "/api/openings/mistake-notes/preview") {
       previews.push(command);
+      if (blind) return Response.json({ code: "opening_answer_withheld" }, { status: 409 });
       return Response.json(snapshot);
     }
     assert.equal(path, "/api/openings/mistake-notes");
@@ -318,6 +329,33 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   await act(async () => annotate.dispatchEvent(new window.Event("change", { bubbles: true })));
   assert.equal(downloaded, current);
   assert.match(document.body.textContent, /PGN NewSaved Old/);
+  const annotation = () => act(async () => annotate.dispatchEvent(new window.Event("change", { bubbles: true })));
+  const importFile = () => act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
+  blind = true;
+  await hint();
+  assert.doesNotMatch(document.body.textContent, /Saved Old|Replace notes and download|Replace conflicting notes and import/,
+    "peer issuance must withdraw retained PGN and saved notes");
+  assert.equal(downloaded, current);
+  assert.equal(posts.length, 0);
+  blind = false;
+  await annotation();
+  assert.match(document.body.textContent, /PGN NewSaved Old/);
+  blind = true;
+  await act(async () => { t.mock.timers.tick(5000); });
+  assert.doesNotMatch(document.body.textContent, /Saved Old|Replace notes and download/, "a missed hint cannot authorize the download");
+  blind = false;
+  await importFile();
+  assert.match(document.body.textContent, /Saved OldImport New/);
+  blind = true;
+  await hint();
+  assert.doesNotMatch(document.body.textContent, /Saved Old|Replace conflicting notes and import/);
+  blind = false;
+  await annotation();
+  blind = true;
+  await click("Replace notes and download");
+  assert.equal(downloaded, current, "confirming a cached annotation requires current permission");
+  blind = false;
+  await annotation();
   await click("Replace notes and download");
   assert.deepEqual(readMistakes(await downloaded.text()), [row(start, "a2a3", "Old")]);
   assert.equal(storage.size, 0);
@@ -334,6 +372,9 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   otherProfile = false;
   await click("Retry note import");
   assert.deepEqual(posts[1], posts[0]);
+  await hint();
+  assert.equal(storage.size, 1);
+  assert.equal(posts.length, 2);
   const otherStorage = new Map();
   globalThis.sessionStorage = tabStorage(otherStorage);
   const otherContainer = document.createElement("main");

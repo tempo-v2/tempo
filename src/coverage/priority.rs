@@ -571,15 +571,19 @@ fn selected_owner(
     ))
 }
 
-pub(crate) async fn refresh(path: PathBuf, writer: writer::Writer, dataset: String) -> ApiResult {
-    let deadline = Instant::now() + WORK_LIMIT;
-    let actual = optional_read::read_value(
-        optional_read::Reader::CoverageGaps,
-        path.clone(),
+pub(crate) async fn refresh(
+    path: PathBuf, writer: writer::Writer, admission: optional_read::Admission,
+    dataset: String, received: Instant,
+) -> ApiResult {
+    let deadline = received + WORK_LIMIT;
+    let actual = admission.project(
+        path.clone(), optional_read::VM_BUDGET,
         |db, _| db::dataset(db),
-    )
-    .await
-    .map_err(ApiError)?;
+        |actual, _, _| Ok(actual),
+    ).await.map_err(ApiError)?;
+    if Instant::now() >= deadline {
+        return Err(ApiError(optional_read::Unavailable.into()));
+    }
     if actual != dataset {
         return Err(ApiError(db::DatasetMismatch.into()));
     }

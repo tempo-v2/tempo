@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Chess } from "chess.js";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, subscribeOpeningDisclosure, visibleRead } from "./api.js";
 
 import { draftIdentity, draftDigest } from "./gap_journal.js";
 
@@ -368,15 +368,18 @@ export function VariantEditor({
   const previewRequest = useRef(null);
   const comparisonRequest = useRef(null);
   const lastDataset = useRef(dataset);
-  useEffect(() => {
-    const hide = () => {
-      if (!document.hidden) return;
+  useLayoutEffect(() => {
+    const retire = () => {
       cancelPreview();
       clearComparison();
       setPreview(null);
+      setError("");
     };
+    const hide = () => { if (document.hidden) retire(); };
+    const stop = subscribeOpeningDisclosure(retire);
     document.addEventListener("visibilitychange", hide);
     return () => {
+      stop();
       document.removeEventListener("visibilitychange", hide);
       previewRequest.current?.abort();
       comparisonRequest.current?.abort();
@@ -526,7 +529,9 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
   const rows = listing?.scope === scope ? listing.rows : [];
   const preview = confirmation?.scope === scope ? confirmation : null;
 
+  const prior = useRef(null);
   function clearView() {
+    prior.current = null;
     request.current?.abort();
     request.current = null;
     setListing(null);
@@ -537,21 +542,9 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
   }
 
   useLayoutEffect(() => {
-    const hide = () => { if (document.hidden) clearView(); };
-    document.addEventListener("visibilitychange", hide);
-    return () => {
-      request.current?.abort();
-      document.removeEventListener("visibilitychange", hide);
-    };
-  }, [scope]);
-
-  useEffect(() => {
-    if (!dataset) {
-      clearView();
-      return;
-    }
-    return visibleRead(async signal => {
-      clearView();
+    clearView();
+    if (!dataset) return;
+    const stop = visibleRead(async signal => {
       try {
         const query = new URLSearchParams({ dataset });
         const result = await readView("coverage/variants/" + encodeURIComponent(address.variant) + "?" + query, signal);
@@ -562,12 +555,26 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
         }
         if (signal.aborted) return;
         const withheld = result.withheld === true;
-        if (withheld) onWithheld?.(address, "Some replacement moves are hidden during your active Study exercise.");
-        setListing({ scope, rows: result.replacements, withheld });
+        const rows = result.replacements;
+        const signature = JSON.stringify([withheld, rows]);
+        if (signature !== prior.current) {
+          clearView();
+          prior.current = signature;
+          if (withheld) onWithheld?.(address, "Some replacement moves are hidden during your active Study exercise.");
+          setListing({ scope, rows, withheld });
+        }
       } catch (error) {
-        if (!signal.aborted) setListError(error.message);
+        if (!signal.aborted) {
+          clearView();
+          setListError(error.message);
+        }
       }
-    }, undefined, { refreshOnReturn: true });
+    }, 5000, { clearOnDisclosure: clearView });
+    return () => {
+      stop();
+      request.current?.abort();
+      request.current = null;
+    };
   }, [scope, generation]);
 
   async function previewRemoval(row) {
@@ -594,7 +601,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
     } catch (error) {
       if (controller.signal.aborted) return;
       if (["stale_gap", "variant_dataset_changed", "opening_answer_withheld"].includes(error.code)) {
-        setListing(null);
+        clearView();
         setListError(error.message);
         if (error.code === "opening_answer_withheld") onWithheld?.(address, error.message);
       } else {
