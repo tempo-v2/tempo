@@ -534,6 +534,10 @@ case "${1:-develop}" in
     python3 -B tools/check_tactic_explanation.py
     python3 -B -m unittest discover -s tools -p test_tactic_explanation_guard.py
     check_boundary chess::evidence::tests::legal_witnesses_and_issued_defenses
+    check_boundary chess::evidence::tests::countercheck_exchange_is_a_variation_not_a_forced_reply
+    check_boundary chess::evidence::tests::principal_variations_stop_at_the_exchange_or_mate
+    check_boundary lesson_analysis::tests::published_routes_exclude_retired_and_replaced_content
+    check_boundary tests::lesson_lines_only_use_background_capacity -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
     check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
     check_boundary db::interactive::tactic_explanation::tests::optional_delivery_never_gates_answer_or_correction
