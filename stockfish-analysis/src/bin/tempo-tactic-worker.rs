@@ -1895,6 +1895,7 @@ printf 'id name Stockfish watch fixture\nuciok\n'
 while IFS= read -r line; do
     case "$line" in
         isready) printf 'readyok\n' ;;
+        'setoption name MultiPV value 2') two=1 ;;
         'position fen rnbqkbnr/'*) stall=1 ;;
         go*)
             if [ "$stall" = 1 ]; then
@@ -1907,7 +1908,7 @@ while IFS= read -r line; do
             for depth in $depths; do
                 printf 'info depth %s multipv 1 score cp 20 pv d8g5\n' "$depth"
                 printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$depth"
-                printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$depth"
+                [ "$two" = 1 ] || printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$depth"
             done
             printf 'bestmove d8g5\n'
             ;;
