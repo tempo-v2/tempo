@@ -151,7 +151,7 @@ Drill and rejected submissions have no explanation request.
 
 | Consumer | Owned interface | Permitted facts and effects |
 | --- | --- | --- |
-| Study and PuzzleBoard | `useTacticExplanation(address, visible, displayedPly, displayedFen)` | Supply a disclosed decision and current display coordinates. Receive an optional panel and shapes. Neither result participates in command construction, admission, playback, continuation or recovery. |
+| Study and PuzzleBoard | `useTacticExplanation(address, visible, displayedPly, displayedFen)` | Supply a disclosed decision and current display coordinates. Receive an optional panel, shapes and locked preview. No result participates in command construction, admission, playback, continuation or recovery. |
 | Explanation controller | `GET /api/tactics/explanations/{kind}/{activity}?dataset=…&miss_ply=…` | Send the dataset, surface, positive immutable attempt or play ID and absolute failed ply. Never send a position, grade, title, attempted move or proposed solution. |
 | Optional query | Study Store, full-line Store and correction Store | In one read transaction, validate the dataset, read one accepted decision and its immutable correction snapshot. A single answer must be an active review without a play and match its first demonstrated answer. A Study play must belong to the active attempt. A Tactics play must belong to first play or practice. Require Again and the action at the failed ply. |
 | Projection | `chess::evidence::verify(route, attempted, limit)` | Chess receives only the missed FEN, issued branch suffix, optional original UCI trial and work budget. It returns a proven pattern, concrete pieces and squares, optional counterexample and replay frames. No callbacks, scores, analysis services or I/O. |
@@ -181,8 +181,7 @@ Study uses a single delivery for local playback. A visible Practice lesson
 rechecks its own address five seconds after each completed read and on Study
 or visibility changes. Clear obsolete clues immediately on invalidation,
 denial or hiding. Stop timers and listeners on exit. An authorized board
-can remain playable while the lesson is withheld. No global cache,
-preference or command journal is involved.
+can remain playable while the lesson is withheld. No browser preference or command journal stores the hint level.
 
 ### Proof and presentation rules
 
@@ -234,6 +233,34 @@ all explanations and blue arrows while retaining the correction guide.
 Recompute the visible step from the issued replay, including the actual
 defense and final mating net. Comparison scores and move glyphs keep their
 separate read paths. Saved game markup no longer supplies board clues.
+
+### Conditional outcomes
+
+After disclosure the first frame may include up to four `outcomes`. Each
+contains `moves` (2–12 legal UCI plies including the issued correction),
+`gain` from the learner’s perspective, and boolean `mate` and `engine`.
+Chess verifies each example. The renderer replays it on private boards,
+checks the root, counts captures and promotion gains and verifies the final
+mate or positive material balance. Omit invalid or oversized examples.
+Each result applies only to the shown continuation. An example cannot
+establish a forced win, a unique defense or the evaluation of another line.
+
+The background worker requests up to two Stockfish continuations at depth
+14 for the position after a published solution move. The interactive
+projection can try one nonblocking cache lookup by that exact FEN after
+releasing the read transaction. A busy or missing cache leaves the issued
+line and local Chess proofs available. The read never starts or waits for
+an engine. Apply the same disclosure checks to every example move.
+
+Show the full resolution by default on a disclosed correction. With examples,
+Show details includes the original pattern and all verified legal replies.
+Objective only hides moves, contrast, details and preview. Show idea adds a
+recognition tip, Show moves opens the conditional lines and Count trades
+restores the ledger. Keep this choice for the mounted decision across the
+first move and refreshed defenses. A new decision defaults to full detail.
+A changed ply or set of branches clears the selected preview. Selecting a
+move opens a separate locked board and running balance without seeking,
+grading, writing or changing the correction guide.
 
 ### Limits and failure isolation
 

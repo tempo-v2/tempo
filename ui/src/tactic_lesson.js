@@ -288,7 +288,7 @@ function outcomes(fen, root, examples) {
   for (const example of examples) {
     try {
       const { moves, engine, mate, gain } = example;
-      check(Array.isArray(moves) && moves.length >= 2 && moves.length <= 16 && moves[0] === root);
+      check(Array.isArray(moves) && moves.length >= 2 && moves.length <= 12 && moves[0] === root);
       check(typeof engine === "boolean" && typeof mate === "boolean");
       const board = new Chess(fen), side = board.turn();
       const won = [], lost = [];
