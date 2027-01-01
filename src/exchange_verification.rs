@@ -525,3 +525,96 @@ fn competing_cards_follow_daily_cutoff_and_pending_changes() -> Result<()> {
     assert_eq!(first()?, "pending");
     Ok(())
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_lesson_leaves_verified_exchange_eligible() -> Result<()> {
+    use crate::{daily_store, full_line::Branch, game_ir::Mainline, game_puzzles, queue_store};
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::{net::UnixListener, time::timeout};
+
+    let _slot = optional_read::optional_read_fixture().await?;
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let path = dir.path().join("db");
+    let mut db = crate::Database::init(&path)?;
+    let now = Utc::now().timestamp();
+    let day = daily_store::day_at(now)?;
+    let fen = "7k/8/8/8/8/8/q7/R6K w - - 0 1";
+    let game = Mainline::validate(&chess::Route {
+        fen: fen.into(),
+        moves: vec!["h1g1".into()],
+    })?;
+    let tx = db.transaction()?;
+    games::test_puzzle_game(&tx, "exchange", Some(&day))?;
+    tx.execute("UPDATE games SET game_ir=? WHERE id='exchange'", [game.encode()])?;
+    game_puzzles::publish(
+        &tx,
+        "exchange",
+        0,
+        Some(day.parse()?),
+        chess::PuzzleTheme::WinningExchange,
+        "h1g1",
+        fen,
+        vec![Branch {
+            moves: vec!["a1a2".into()],
+            endings: vec![],
+            checkmate_finish: false,
+        }],
+        false,
+    )?;
+    game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?;
+    tx.commit()?;
+    while !queue_store::seed_batch(&mut db)? {}
+    daily_store::prepare_test_day(&mut db, now)?;
+    let card = pick(&db, now)?.unwrap().card;
+    assert_eq!(daily_store::order::head(&db, &day)?.unwrap().card, card);
+
+    std::fs::DirBuilder::new().mode(0o700).create(path.with_extension("tq"))?;
+    let lessons = UnixListener::bind(wire::lesson_path(&path))?;
+    let impact = UnixListener::bind(wire::impact_path(&path))?;
+    let writer = Writer::start(crate::Database::init(&path)?, None)?;
+    let lesson = opening_engine::lesson_lines(&path, fen.into());
+    tokio::pin!(lesson);
+    let verify = async {
+        let (mut held, _) = lessons.accept().await?;
+        let request = wire::read_test_engine_request(&mut held).await?;
+        assert!(matches!(request.mode, wire::EngineMode::LessonLines { .. }));
+        let respond = async {
+            let (mut stream, _) = impact.accept().await?;
+            let request = wire::read_test_engine_request(&mut stream).await?;
+            assert_eq!(request.fen, fen);
+            assert!(matches!(request.mode, wire::EngineMode::HistoryRoots { depth: 16, .. }));
+            let lines = chess::legal(&chess::position(fen)?)
+                .into_iter()
+                .map(|m| wire::ReplyLine {
+                    score: wire::Score::Centipawns {
+                        white: if m == "a1a2" { 500 } else { -500 },
+                    },
+                    variation: vec![m.clone(), "h8g8".into(), "h1g1".into()],
+                    first_move: m,
+                })
+                .collect();
+            wire::send(&mut stream, &wire::SparRootsReply::Evaluated {
+                engine: "fixture".into(), depth: 16, lines,
+            }).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (worked, ()) = tokio::try_join!(step(&path, &writer), respond)?;
+        assert!(worked);
+        Ok::<_, anyhow::Error>(held)
+    };
+    let held = tokio::select! {
+        _ = &mut lesson => anyhow::bail!("lesson ended before exchange verification"),
+        result = timeout(Duration::from_secs(3), verify) => result??,
+    };
+    assert!(db.query_row(
+        "SELECT status='verified' AND retry=0 AND tactic_hold_until IS NULL
+         FROM exchange_check JOIN prepared_queue ON card_id=card WHERE card=?",
+        [&card], |r| r.get::<_, bool>(0),
+    )?);
+    assert_eq!(daily_store::order::head(&db, &day)?.unwrap().card, card);
+    drop(held);
+    assert!(lesson.await.is_none());
+    writer.close();
+    Ok(())
+}

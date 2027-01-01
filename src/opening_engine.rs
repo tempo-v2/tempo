@@ -655,7 +655,7 @@ pub(crate) async fn threat_pair(
 
 pub(crate) async fn lesson_lines(database: &Path, fen: String) -> Option<Vec<Vec<String>>> {
     let owner = wire::private_directory_owner(database).ok()?;
-    let endpoint = Endpoint::at(wire::impact_path(database), owner);
+    let endpoint = Endpoint::at(wire::lesson_path(database), owner);
     let request = wire::EngineRequest { fen, mode: wire::EngineMode::LessonLines { remaining_ms: 0 } };
     forward(Some(&endpoint), request, Instant::now() + Duration::from_secs(5)).await.ok()
 }

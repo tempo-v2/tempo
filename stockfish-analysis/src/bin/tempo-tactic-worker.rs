@@ -423,6 +423,7 @@ enum EngineService {
     Analysis,
     Review,
     Impact,
+    Lesson,
     Verification,
 }
 
@@ -432,7 +433,8 @@ impl EngineService {
         match self {
             Self::Analysis => !matches!(mode, wire::EngineMode::LessonLines { .. } | QuickRootPair { .. } | HistoryRoots { .. }),
             Self::Review => matches!(mode, HistoryRoots { depth:12 | 20, .. }),
-            Self::Impact => matches!(mode, wire::EngineMode::LessonLines { .. } | HistoryRoots { depth: 12 | 16 | 18, .. }),
+            Self::Lesson => matches!(mode, wire::EngineMode::LessonLines { .. }),
+            Self::Impact => matches!(mode, HistoryRoots { depth: 12 | 16 | 18, .. }),
             Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
         }
     }
@@ -1017,6 +1019,14 @@ fn start_watch_engines(
         EngineService::Impact,
     ) {
         eprintln!("Tactical impact analysis unavailable: {error:#}");
+    }
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::lesson_path(database),
+        engine.separate_lane(),
+        EngineService::Lesson,
+    ) {
+        eprintln!("Tactical lesson analysis unavailable: {error:#}");
     }
 }
 
@@ -1612,6 +1622,7 @@ done
             fen: "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1".into(),
             mode: wire::EngineMode::LessonLines { remaining_ms: 3000 },
         };
+        assert!(!EngineService::Impact.accepts(&request.mode));
         assert!(!EngineService::Analysis.accepts(&request.mode));
         assert!(!EngineService::Verification.accepts(&request.mode));
         assert!(!EngineService::Review.accepts(&request.mode));
@@ -1622,7 +1633,7 @@ done
                 let (mut client, server) = tokio::io::duplex(4096);
                 client.write_all(&serde_json::to_vec(&request)?).await?;
                 client.write_all(b"\n").await?;
-                serve_engine(server, &engine, &admission, EngineService::Impact, Instant::now()).await?;
+                serve_engine(server, &engine, &admission, EngineService::Lesson, Instant::now()).await?;
                 let lines: Vec<Vec<String>> = wire::read(&mut client).await?;
                 assert_eq!(lines, [["d8g5"], ["g7f6"]]);
                 assert_eq!(admission.available_permits(), 1);
@@ -1975,6 +1986,41 @@ done
         fs::write(&database, [])?;
         fs::DirBuilder::new().mode(0o700).create(database.with_extension("tq"))?;
         Ok(database)
+    }
+
+    #[tokio::test]
+    async fn stalled_lesson_does_not_block_exchange_search() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        use wire::{EngineMode, EngineRequest, SparRootsReply};
+        let (scratch, executable) = watch_fixture("lx")?;
+        let database = watch_database(&scratch)?;
+        start_watch_engines(&database, &Stockfish::new(executable));
+        let lesson = EngineRequest {
+            fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+            mode: EngineMode::LessonLines { remaining_ms: 5000 },
+        };
+        let mut held = send_engine(&wire::lesson_path(&database), &lesson).await?;
+        wait_for_search(&scratch.0.join("search-started")).await?;
+        let fen = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
+        for depth in [16, 18] {
+            let exchange = EngineRequest {
+                fen: fen.into(),
+                mode: EngineMode::HistoryRoots {
+                    history: wire::PositionHistory { start: fen.into(), moves: vec![] },
+                    remaining_ms: wire::CONFIRM_MILLIS, depth,
+                },
+            };
+            assert!(!EngineService::Lesson.accepts(&exchange.mode));
+            let mut peer = send_engine(&wire::impact_path(&database), &exchange).await?;
+            let result = timeout(Duration::from_secs(2), wire::read::<SparRootsReply>(&mut peer)).await??;
+            assert!(matches!(result, SparRootsReply::Evaluated { depth: actual, lines, .. }
+                if actual == depth && lines.len() == 3), "exchange search was unavailable");
+            assert!(matches!(held.try_read(&mut [0; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        }
+        held.shutdown().await?;
+        let mut bytes = Vec::new();
+        timeout(Duration::from_secs(2), held.read_to_end(&mut bytes)).await??;
+        Ok(())
     }
 
     #[tokio::test]

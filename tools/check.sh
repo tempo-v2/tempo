@@ -106,6 +106,7 @@ case "${1:-develop}" in
     check_boundary exchange_verification::competing_cards_follow_daily_cutoff_and_pending_changes
     check_boundary exchange_verification::complete_search_requires_payoff_and_exact_answers
     check_boundary exchange_verification::holds_fence_daily_and_practice_without_changing_user_holds
+    check_boundary exchange_verification::stalled_lesson_leaves_verified_exchange_eligible
     check_boundary db::interactive::queries::tests::trend_rechecks_never_reopen_games_review_or_puzzle_collection
     check_boundary capture_publication::simplest::trend_tests::partial_score_prefix_resumes_only_unverified_roots_before_qualification
     check_boundary capture_publication::simplest::trend_tests::unresolved_played_exchange_is_not_equivalence_to_a_verified_fork
@@ -538,6 +539,7 @@ case "${1:-develop}" in
     check_boundary chess::evidence::tests::principal_variations_stop_at_the_exchange_or_mate
     check_boundary lesson_analysis::tests::published_routes_exclude_retired_and_replaced_content
     check_boundary db::interactive::tactic_explanation::tests::backfill_enriches_only_disclosed_corrections
+    check_boundary tests::stalled_lesson_does_not_block_exchange_search -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::lesson_lines_only_use_background_capacity -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
     check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources

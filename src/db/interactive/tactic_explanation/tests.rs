@@ -623,7 +623,7 @@ async fn backfill_enriches_only_disclosed_corrections() -> Result<()> {
             .create(path.with_extension("tq"))?;
         assert!(lesson_analysis::lookup(AFTER).is_none());
         if warm {
-            let peer = UnixListener::bind(wire::impact_path(&path))?;
+            let peer = UnixListener::bind(wire::lesson_path(&path))?;
             let (stop, signal) = watch::channel(false);
             let worker = tokio::spawn(lesson_analysis::backfill(path.clone(), signal));
             timeout(Duration::from_secs(7), async {

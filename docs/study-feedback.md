@@ -154,7 +154,7 @@ Drill and rejected submissions have no explanation request.
 | Study and PuzzleBoard | `useTacticExplanation(address, visible, displayedPly, displayedFen)` | Supply a disclosed decision and current display coordinates. Receive an optional panel, shapes and locked preview. No result participates in command construction, admission, playback, continuation or recovery. |
 | Explanation controller | `GET /api/tactics/explanations/{kind}/{activity}?dataset=…&miss_ply=…` | Send the dataset, surface, positive immutable attempt or play ID and absolute failed ply. Never send a position, grade, title, attempted move or proposed solution. |
 | Optional query | Study Store, full-line Store and correction Store | In one read transaction, validate the dataset, read one accepted decision and its immutable correction snapshot. A single answer must be an active review without a play and match its first demonstrated answer. A Study play must belong to the active attempt. A Tactics play must belong to first play or practice. Require Again and the action at the failed ply. |
-| Projection | `chess::evidence::verify(route, attempted, limit)` | Chess receives only the missed FEN, issued branch suffix, optional original UCI trial and work budget. It returns a proven pattern, concrete pieces and squares, optional counterexample and replay frames. No callbacks, scores, analysis services or I/O. |
+| Projection | `chess::evidence::verify(route, attempted, limit)` and `explain(route, attempted, limit, lines)` | Both receive the missed FEN, issued branch suffix, optional original UCI trial and work budget. Only `explain` also receives up to two untrusted principal variations of at most 15 plies each, keyed by the exact FEN after the correction move. Chess validates the moves and returns patterns, replay frames and conditional examples of at most 12 plies. The exchange stopping rule is a heuristic. No callbacks, scores, analysis services or I/O. |
 | Projection | `tactic_lesson::compose(evidence)` | A pure mapping from verified values to one lesson and recognition principle. Only the renderer selects wording, SAN, board colors and layout. |
 | Board renderer | `decodeLesson(reply, key)` and `presentLessonFrame(lesson, ply, fen, details)` | Require version 1, exact address, demonstrated moves, legal replay and matching frame FEN. Compose lesson shapes with the green guide, opponent move and user marks. Local hide and detail controls apply only to this decision. |
 
@@ -246,7 +246,13 @@ Each result applies only to the shown continuation. An example cannot
 establish a forced win, a unique defense or the evaluation of another line.
 
 The background worker requests up to two Stockfish continuations at depth
-14 for the position after a published solution move. The interactive
+14 for the position after a published solution move. Its dedicated lesson
+socket admits one physical search with a five-second deadline and no queue.
+A stalled lesson cannot occupy the Impact slot used for exchange qualification.
+There is no fallback to another engine socket. Chess checks up to 16 plies
+including the correction. Two quiet plies following a material gain suggest
+an endpoint only if the gain holds through the end of the variation. Omit
+a payoff beyond ply 12 instead of shortening it. The interactive
 projection can try one nonblocking cache lookup by that exact FEN after
 releasing the read transaction. A busy or missing cache leaves the issued
 line and local Chess proofs available. The read never starts or waits for

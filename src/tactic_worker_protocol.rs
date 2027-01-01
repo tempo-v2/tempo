@@ -244,6 +244,10 @@ pub fn impact_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("impact")
 }
 
+pub fn lesson_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("lesson")
+}
+
 pub fn verification_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("verify")
 }
