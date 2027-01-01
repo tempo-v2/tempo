@@ -1286,3 +1286,47 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .tactic-lesson p:last-child { margin-bottom: 0; }
 .tactic-lesson .lesson-tip { color: var(--muted); font-size: .93em; }
 .tactic-lesson button { font-size: .9em; }
+
+/* Daily Study comparisons share the available height between two equal boards. */
+@media (min-width: 681px) {
+  main:has(.study-title-row ~ .contrast) {
+    margin-block: .6rem;
+  }
+  .study-title-row:has(~ .contrast) {
+    flex-wrap: nowrap;
+    padding-bottom: .45rem;
+    border-bottom: 1px solid var(--divider);
+  }
+  .study-title-row:has(~ .contrast) h1 { font-size: 1.4rem; }
+  .study-title-row:has(~ .contrast) .study-queue-summary { flex: 1; }
+  .study-title-row:has(~ .contrast) .study-counts { flex: 1 1 16rem; font-size: .9rem; }
+  .study-title-row:has(~ .contrast) .study-totals {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 1rem;
+    margin: 0;
+  }
+  .study-title-row ~ .contrast {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    padding-top: .5rem;
+  }
+  .study-title-row ~ .contrast > * { grid-column: 1 / -1; }
+  .study-title-row ~ .contrast > :is(h2, p:first-of-type) { grid-column: 1; margin: 0; }
+  .study-title-row ~ .contrast > .study-analysis-actions {
+    grid-area: 1 / 2 / 3 / 3;
+    align-self: center;
+    margin: 0;
+  }
+  .study-title-row ~ .contrast .contrast-positions {
+    /* Reserve navigation, summary, prompt, position labels and outer spacing. */
+    --board-room: max(16rem, 100dvh - 15rem);
+    width: min(100%, calc(2 * var(--board-room) + clamp(.8rem, 2vw, 1.75rem)));
+    justify-self: center;
+  }
+  .study-title-row ~ .contrast .contrast-positions:has(.feedback) {
+    --board-room: max(16rem, 100dvh - 22rem);
+  }
+  .study-title-row ~ .contrast .contrast-positions :is(.controls, p) { margin-block: .2rem; }
+  .study-title-row ~ .contrast > button { justify-self: center; }
+}
