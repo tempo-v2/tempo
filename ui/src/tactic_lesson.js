@@ -388,6 +388,7 @@ export function presentLessonFrame(lesson, ply, displayedFen, details) {
     } else if (last.captured) progress += "The " + pieces[last.captured] + " comes off the board.";
   }
   if (lesson.exchange && ply) progress += " Material change so far " + signed(frame.balance) + ".";
-  return { shapes: cues, replies: ply <= 1 ? lesson.replies : [], progress, text: lesson.text, details: ply <= 1 ? lesson.details : [],
+  return { shapes: cues, replies: ply <= 1 ? lesson.replies : [], progress,
+    text: ply <= 1 ? lesson.text : null, details: ply <= 1 ? lesson.details : [],
     extra: ply === 1 ? extra : [] };
 }

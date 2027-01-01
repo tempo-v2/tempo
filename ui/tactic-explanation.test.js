@@ -784,7 +784,7 @@ for (const level of ["Objective only", "Show idea"]) {
     assert.match(panel().textContent,/Count the king’s exits/);
     await click("Show moves");
     assert.match(panel().textContent,/Ke8.*Qg8# delivers mate/);
-    assert.doesNotMatch(panel().textContent,/Example line|preview|Count trades/);
+    assert.doesNotMatch(panel().textContent,/After Qd5|only to c8 and e8|Example line|preview|Count trades|Count the king’s exits/);
     assert.equal(document.querySelectorAll('[aria-label="Interactive chessboard"]').length,1);
     await click("Objective only");
     assert.doesNotMatch(panel().textContent,/Qd5|Ke8|Qg8/);

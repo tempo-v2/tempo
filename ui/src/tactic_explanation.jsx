@@ -76,7 +76,7 @@ export function useTacticExplanation(address, visible, displayedPly, displayedFe
           onClick={() => update({ step: undefined })}>Close preview</button></p>}
       </>}
       {stage >= 3 && example.ledger && <p>{example.ledger}</p>}
-    </> : <p>{frame.text}</p>}
+    </> : frame.text && <p>{frame.text}</p>}
     {(lesson.outcomes.length > 0 || !showMoves) &&
       <button type="button" onClick={() => {
         setOptions({ key, stage: nextStage });
@@ -90,7 +90,7 @@ export function useTacticExplanation(address, visible, displayedPly, displayedFe
       </div>}
       {frame.progress && <p aria-live="polite">{frame.progress}</p>}
       {lesson.contrast && displayedPly === 0 && <p><b>Your move</b> · {lesson.contrast}</p>}
-      {!example && <p className="lesson-tip">{lesson.tip}</p>}
+      {!example && displayedPly <= 1 && <p className="lesson-tip">{lesson.tip}</p>}
       {Boolean(example || frame.details.length || frame.extra.length || frame.replies.length > 3) && <>
         <button type="button" aria-expanded={details} onClick={() => setOptions({ ...preferences, details: !details })}>
           {details ? "Hide details" : "Show details"}</button>
