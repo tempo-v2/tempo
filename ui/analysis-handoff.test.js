@@ -1401,3 +1401,43 @@ test("Library bulk draft keeps each starting position when selecting and removin
   assert.match(screen.document.body.textContent, /d5/);
   assert.ok(!screen.button("View alternative 1"));
 });
+
+test("Library cannot use a rejected draft's conflict choices on a new collection", async t => {
+  const { screen, dataset, sounds, draft } = await libraryScreen(t);
+  const entries = new Map();
+  t.mock.method(localStorage, "getItem", key => entries.get(key) ?? null);
+  t.mock.method(localStorage, "setItem", (key, value) => entries.set(key, value));
+  t.mock.method(localStorage, "removeItem", key => entries.delete(key));
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", { configurable:true, value:{ request: async (_, work) => work() } });
+  t.after(() => descriptor ? Object.defineProperty(navigator, "locks", descriptor) : delete navigator.locks);
+  let settlement;
+  const props = { sounds, fromGame:{...draft, source:"library", name:"Choices", variations:[["d2d4"]]},
+    onContinuationDraft() {}, onDiscardContinuation() {},
+    onContinuationSaveSettled: (line, result) => { settlement = {...line, ...result}; } };
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname } = new URL(path, "https://tempo.test");
+    if (pathname === "/api/context") return reply({dataset});
+    if (pathname === "/api/openings/pgn") return reply({routes:[
+      {fen, moves:["a2a3"]}, {fen,moves:["b2b3"]},
+    ]});
+    if (pathname === "/api/openings") return Response.json({
+      code:"opening_reply_conflict", error:"Choose a reply",
+      replies:{saved:"Nf3", proposed:"d4", branch:1, other_branch:0},
+    }, {status:409});
+    return reply([]);
+  });
+  await screen.render("Library", props);
+  await act(async () => screen.button("Save opening").closest("form")
+    .dispatchEvent(new screen.window.Event("submit", {bubbles:true, cancelable:true})));
+  assert.equal(settlement?.accepted, false, screen.document.body.textContent);
+  await screen.render("Library", {...props, continuationSettlement:settlement});
+  assert.ok(screen.button("Keep Nf3 and remove branch 2 from draft"));
+  assert.ok(screen.button("Keep d4 and remove branch 1 from draft"));
+  const input = screen.document.querySelector('.opening-import input[type="file"]');
+  Object.defineProperty(input, "files", {value:[new Blob(["1. a3 *\n1. b3 *"])]});
+  await act(async () => input.dispatchEvent(new screen.window.Event("change", {bubbles:true})));
+  await screen.click("Load all games and variations");
+  assert.ok(screen.button("View alternative 1"));
+  assert.ok(!screen.document.querySelector('[aria-label="Review reply conflict"]'));
+});
