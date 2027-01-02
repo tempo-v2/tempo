@@ -133,7 +133,7 @@ load fails, Retry sends only Next. Returning to a saved answer shows its
 result without advancing. Board sounds can be changed in Settings on
 desktop and private web. Each browser origin saves its own sound preference.
 Games imports all records in a PGN file and checkpoints batches on this device.
-Openings offers **Load all games and variations** for collections with a shared
+Openings offers **Load all games and variations** and preserves each game’s
 starting position. For a single puzzle, game review or continuation, select
 the game number. Move editors read tags, moves and variations and omit comments.
 Use the notes importer for annotated repertoire notes.

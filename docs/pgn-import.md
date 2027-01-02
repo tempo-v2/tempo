@@ -26,10 +26,13 @@ is permitted. Removing a branch changes the draft for a new request.
 
 ## Publication and recovery
 
-The HTTP adapter limits simultaneous receipt of large opening bodies to one
-per router. The common JSON window is 128 MiB plus 4096 bytes. A collection
-can span windows. A normalized individual entry and the final opening draft
-must fit a window. Two staging slots admit large opening saves. Save uses a
+The HTTP adapter admits one durable opening save body at a time per router.
+Variant preview, comparison, gap preview and correction each use their
+existing read admission and deadline before receiving a body. A stalled
+preview cannot occupy the save slot. The JSON window is 128 MiB plus 4096 bytes.
+A collection can span windows. A normalized individual entry and the final opening draft
+must fit a window. The retained opening command must also fit the browser’s
+local storage quota before delivery. Two staging slots admit large opening saves. Save uses a
 ten-second deadline including preparation. Browser cancellation does not
 revoke an accepted command.
 
