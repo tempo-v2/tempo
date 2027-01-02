@@ -1377,18 +1377,24 @@ test("Library bulk draft keeps each starting position when selecting and removin
     const { pathname } = new URL(path, "https://tempo.test");
     if (pathname === "/api/context") return reply({ dataset });
     if (pathname === "/api/openings/pgn") {
-      assert.equal(JSON.parse(options.body).collection, true);
+      if (!JSON.parse(options.body).collection) return Response.json({error:"Previous invalid line"}, {status:400});
       return reply({ routes });
     }
     if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis:"open", legacy_drafts_allowed:true });
     return reply([]);
   });
   await screen.render("Library", { beginCreate:true, sounds, learnSide:"black" });
+  const control = screen.document.querySelector('.opening-import input[type="file"]');
+  Object.defineProperty(control, "files", { configurable:true, value:[new Blob(["invalid *"])] });
+  await act(async () => control.dispatchEvent(new screen.window.Event("change", { bubbles:true })));
+  await screen.click("Load position");
+  assert.match(screen.document.body.textContent, /Previous invalid line/);
   const input = screen.document.querySelector('.opening-import input[type="file"]');
   const file = new Blob(['1. d4 d5 *\n\n[SetUp "1"]\n[FEN "' + board.fen() + '"]\n\n1... c5 *']);
   Object.defineProperty(input, "files", { value:[file] });
   await act(async () => input.dispatchEvent(new screen.window.Event("change", { bubbles:true })));
   await screen.click("Load all games and variations");
+  assert.doesNotMatch(screen.document.body.textContent, /Previous invalid line/);
   await screen.click("View alternative 1");
   assert.match(screen.document.body.textContent, /c5/);
   await screen.click("Remove displayed branch from draft");

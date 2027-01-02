@@ -2566,14 +2566,12 @@ fn browser_routes(app: &App) -> Router<App> {
         .route(
             "/api/coverage/variants/preview",
             post(http_analysis::preview_variant)
-                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
-                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
         .route(
             "/api/coverage/variants/compare",
             post(http_analysis::compare_variant)
-                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
-                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
         .route(
             "/api/coverage/variants/save",
@@ -2597,14 +2595,12 @@ fn browser_routes(app: &App) -> Router<App> {
         .route(
             "/api/coverage/preview",
             post(http_analysis::preview_gap_edit)
-                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
-                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
         .route(
             "/api/coverage/correct",
             post(http_analysis::correct_gap)
-                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
-                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
         .route(
             "/api/coverage/replace",

@@ -676,9 +676,10 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       sounds.cancel();
       const [first,...variations] = unique.values();
       setDraftBranch(null);
-      setDraftCursor(null);
       setOpening(null);
-      setDraft({ ...draft, ...first, variations, start_at:0 });
+      setDraftError("");
+      setStartingText("");
+      editDraft({ ...draft, ...first, variations, start_at:0 });
       notify(unique.size + " distinct lines loaded. Review before saving.");
     } finally {
       signal.removeEventListener("abort",cancel);
