@@ -179,8 +179,8 @@ pub(crate) fn exact_path(
              CROSS JOIN opening_catalog_line m
              ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
              WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3)
-               AND m.drill_root IS NOT NULL AND octet_length(m.drill_path)<=?4",
-            (repertoire, color, line, chess::MAX_PLIES * 8 + 2),
+               AND m.drill_root IS NOT NULL",
+            (repertoire, color, line),
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
@@ -188,7 +188,6 @@ pub(crate) fn exact_path(
         return Ok(None);
     };
     let path: Vec<String> = serde_json::from_str(&path)?;
-    ensure!(path.len() <= chess::MAX_PLIES, "Invalid drill route");
     Ok(Some((fen, path)))
 }
 
@@ -393,7 +392,6 @@ pub(crate) fn moves(
     root: &Root,
     prefix: &[String],
 ) -> Result<Vec<Move>> {
-    ensure!(prefix.len() <= chess::MAX_PLIES, "invalid drill route");
     let mut path = prefix.to_vec();
     let mut board = chess::position(&root.fen)?;
     for movement in prefix {

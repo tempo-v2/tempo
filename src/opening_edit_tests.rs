@@ -197,7 +197,7 @@ fn trimmed_migrated_conflicts_retire_exact_replies_and_keep_their_holds() -> Res
         for card in &plan.cards {
             old.execute("INSERT OR IGNORE INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
                     VALUES (?1,'opening',?2,'white',?3,?4,?5,'alpha',?6,?7)",
-                (card.id("alpha"),id,&card.fen,&card.position,&card.answers,&card.version,&card.context))?;
+                (card.id("alpha"),id,&card.fen,&card.position,&card.answers,&card.version,&card.context_json()?))?;
         }
         let last = plan.cards.last().unwrap();
         position = last.position.clone();

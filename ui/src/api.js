@@ -114,17 +114,6 @@ export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
   return readWorkspaceView(path, signal, { key: path.split("?")[0], data, timeoutMs });
 }
 
-export function fileText(event, setter, setError, signal, maxMiB = 64) {
-  const file = event.target.files?.[0];
-  if (!file) return;
-  if (file.size > maxMiB * 1024 * 1024) { setError(`Choose a PGN up to ${maxMiB} MiB.`); return; }
-  return file.text().then((text) => {
-    if (!signal?.aborted) setter(text);
-  }, (error) => {
-    if (!signal?.aborted) setError(error.message);
-  });
-}
-
 // Only disposable reads use this deadline. Durable commands keep their recovery rules.
 export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);

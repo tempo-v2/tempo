@@ -479,7 +479,7 @@ pub(crate) fn archived_prefix_visible(
         return Ok(false);
     }
     let mut board = chess::position(game.start())?;
-    for played in game.moves().take(plies.unwrap_or(chess::MAX_PLIES)) {
+    for played in game.moves().take(plies.unwrap_or(usize::MAX)) {
         check()?;
         if withheld.contains(&chess::position_id(&board)) {
             return Ok(false);
@@ -525,14 +525,14 @@ pub(crate) fn recover_capture_positions(tx: &Transaction<'_>) -> Result<()> {
 }
 
 const ARCHIVED_MAINLINE_SQL: &str =
-    "SELECT game_ir FROM games WHERE id=?1 AND octet_length(game_ir)<=?2";
+    "SELECT game_ir FROM games WHERE id=?1";
 
 /// Determine whether the addressed canonical game contains the recorded move.
 pub(crate) fn has_archived_move(db: &Connection, id: &str, ply: usize) -> Result<bool> {
     let payload: Option<Vec<u8>> = db
         .query_row(
             ARCHIVED_MAINLINE_SQL,
-            params![id, Mainline::MAX_ENCODED_BYTES],
+            params![id],
             |row| row.get(0),
         )
         .optional()?;
@@ -547,7 +547,7 @@ pub(crate) fn has_archived_move(db: &Connection, id: &str, ply: usize) -> Result
 fn archived_mainline(db: &Connection, id: &str) -> Result<Option<Mainline>> {
     Ok(db.query_row(
         ARCHIVED_MAINLINE_SQL,
-        params![id, Mainline::MAX_ENCODED_BYTES],
+        params![id],
         |row| Ok(row.get_ref(0)?.as_blob().ok().and_then(|raw| Mainline::decode(raw).ok())),
     ).optional()?.flatten())
 }

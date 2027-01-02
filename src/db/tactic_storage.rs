@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA | super::RANDOM_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA | super::RANDOM_SCHEMA | super::LABEL_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -149,13 +149,14 @@ impl Database {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         let prior = Self::version(&db)?;
-        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA | super::RANDOM_SCHEMA) {
+        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA | super::RANDOM_SCHEMA | super::LABEL_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(Self::version(&tx)? == prior);
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
-            super::install_schema_127(&tx)?;
+            if prior < super::LABEL_SCHEMA { super::install_schema_127(&tx)?; }
+            super::pgn_schema::install(&tx)?;
             super::trend_upgrade::check(&tx)?;
             if prior == super::TREND_SCHEMA {
                 super::install_review_layout(&tx)?;

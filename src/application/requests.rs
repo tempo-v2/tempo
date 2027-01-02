@@ -58,7 +58,6 @@ impl SaveOpening {
     ) -> Result<(catalog::OpeningPlan, Vec<catalog::OpeningPlan>, Vec<String>)> {
         let (plan, mut positions) = catalog::prepare_opening_save_until(&self.opening, stopped)?;
         let mut variations = Vec::new();
-        ensure!(self.variations.len() <= 1024, "Too many imported branches.");
         for route in &self.variations {
             ensure!(!stopped(), "Opening preparation expired.");
             ensure!(

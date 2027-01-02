@@ -1537,6 +1537,18 @@ pub(crate) fn reclaim_opening_projection(db: &Connection, card: &str) -> Result<
     Ok(())
 }
 
+/// Finish the generation's projection delta. An intervening accepted
+/// assessment may already have seeded a current lease. Keep that lease.
+pub(crate) fn ensure_published_opening(db: &Connection, card: &str) -> Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue WHERE card_id=?1 AND active=1 AND kind='opening')",
+        [card], |row| row.get::<_, bool>(0),
+    )? {
+        activate_opening(db, card)?;
+    }
+    Ok(())
+}
+
 /// Make the exact supplied published version available under a fresh lease epoch.
 pub(crate) fn activate_opening(db: &Connection, card: &str) -> Result<()> {
     anyhow::ensure!(can_repeat(db, card)?, Preparing);

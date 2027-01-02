@@ -30,7 +30,6 @@ function parseMoves(line, text, focus) {
   const tokens = [...text.replace(/(?:^|\s)\d+\.(?:\.\.)?/g, number => " ".repeat(number.length)).matchAll(/\S+/g)];
   let firstChange;
   for (const [ply, match] of tokens.entries()) {
-    if (ply === 1024) return { ...draft, error: "A line can contain up to 1,024 half-moves." };
     const [token] = match;
     let move;
     try { move = game.move(token, { strict: true }); }
@@ -81,8 +80,8 @@ function importedExploration(line, source, ply) {
       throw new Error("The comparison position no longer matches the saved line. Return to comparison and import again.");
     }
     const branches = [source.moves, ...(source.variations ?? [])].map(suffix => {
-      if (!Array.isArray(suffix) || !suffix.length || prefix.length + suffix.length > 1024) {
-        throw new Error("The imported comparison branch is incomplete or too long.");
+      if (!Array.isArray(suffix) || !suffix.length) {
+        throw new Error("The imported comparison branch is incomplete.");
       }
       const moves = [...prefix, ...suffix];
       position({ fen: line.route.fen, moves });
@@ -296,7 +295,6 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     }
   }
   function explore(uci) {
-    if (history.length >= 1024 && ply >= 1024) return;
     const next = position(route);
     const move = play(next, uci);
     sounds.play(moveCue(move, next));
@@ -338,7 +336,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} learnerColor={line.color} identity={line.id} analysis={analysis}
         threatActive={!comparingEdit}
         history={history} ply={ply} seek={setCursor}
-        onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore} />
+        onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit ? undefined : explore} />
       {pgnImport}
       {exploration?.imported && <><p>{1 + exploration.variations.length} imported branches are available for repertoire authoring.</p>
         {onAuthor && <button type="button" disabled={locked || stagedEdit || comparingEdit || recoveryUnavailable || cleanupBlockingSave || Boolean(pendingCommand)}
@@ -506,7 +504,6 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
   const next = authored && !stale && line.route.moves[ply] && route.moves.every((move, i) => move === line.route.moves[i])
     ? [line.route.moves[ply]] : [];
   function explore(uci) {
-    if (ply >= 1024) return;
     const copy = position(route);
     const move = play(copy, uci);
     sounds.play(moveCue(move, copy));
@@ -540,7 +537,7 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
     <AnalysisWorkspace board={authorized && <div inert={editing || undefined}>
         <WorkspaceBoard game={game} focusTimeline orientation={line.color} learnerColor={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
           threatActive={!editing}
-          onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
+          onMove={explore} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
         {pgnImport}
         {onAuthor && moves.length > effectiveStart && <button type="button" disabled={stale || editing} onClick={() => {
           if (document.hidden) return;

@@ -201,5 +201,6 @@ test("a chosen Black start keeps only the requested main-line suffix in importer
   assert.deepEqual(gameStarts(selectedPuzzle(moves, 2)).map(m => m.san), ["g4", "Qh4#"]);
   assert.equal(selectedPuzzle(gameStarts("1. f3 e5 2. g4 Qh4# *"), 3), mate);
   assert.throws(() => gameStarts("1. e4 (1. d4) e5 *"), /one main line/);
-  assert.throws(() => gameStarts("x".repeat(8193)), /8 KiB/);
+  const long = Array.from({length:257}, (_,n) => (2*n+1)+". Nf3 Nf6 "+(2*n+2)+". Ng1 Ng8").join(" ");
+  assert.equal(gameStarts("{"+ "x".repeat(8193)+"} "+long+" *").length,1028);
 });

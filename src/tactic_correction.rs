@@ -24,7 +24,7 @@ pub fn start(
     first_play: bool,
 ) -> Result<()> {
     ensure!(
-        !moves.is_empty() && moves.len() <= chess::MAX_PLIES,
+        !moves.is_empty(),
         Conflict::Attempt
     );
     db.execute("INSERT INTO tactic_correction(kind,activity,fen,moves,total,first_play) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -223,6 +223,6 @@ pub(crate) fn original(db: &Connection, kind: &str, id: i64) -> Result<Option<ch
     ).optional()?;
     let Some((fen, encoded, total)) = row else { return Ok(None); };
     let moves: Vec<String> = serde_json::from_str(&encoded)?;
-    ensure!(moves.len() == total && (1..=chess::MAX_PLIES).contains(&total));
+    ensure!(moves.len() == total && total > 0);
     Ok(Some(chess::Route { fen, moves }))
 }

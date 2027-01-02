@@ -1204,7 +1204,7 @@ fn schema43_partial_first_line_preserves_progress_and_indexes_prefix_on_resume()
         for card in &plan.cards[..24] {
             old.execute("INSERT OR IGNORE INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
                     VALUES(?1,'opening','Knights','white',?2,?3,?4,?5,?6,?7)",
-                (&card.id(&repertoire),&card.fen,&card.position,&card.answers,&repertoire,&card.version,&card.context))?;
+                (&card.id(&repertoire),&card.fen,&card.position,&card.answers,&repertoire,&card.version,&card.context_json()?))?;
         }
         let confirmed = coverage::revision(&old, &repertoire)?;
         old.execute(

@@ -665,13 +665,12 @@ for (const compact of [false, true]) for (const allowContinuation of [true, fals
 }
 
 for (const oversized of ["main", "variation"]) {
-  test(`anchored PGN rejects an oversized ${oversized} before replacing the displayed route or draft`, async t => {
+  test(`anchored PGN preserves a ${oversized} beyond 1024 plies`, async t => {
     const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";');
     const board = new Chess();
     board.move("e4");
     const anchor = { fen: new Chess().fen(), moves: ["e2e4"] };
     const draft = { moves: anchor.moves, variations: [["e2e4", "c7c5"]] };
-    const before = structuredClone(draft);
     const cycle = ["g8f6", "g1f3", "f6g8", "f3g1"];
     const fragment = Array.from({ length: 1024 }, (_, i) => cycle[i % cycle.length]);
     const short = { fen: board.fen(), moves: ["e7e5"] };
@@ -691,11 +690,11 @@ for (const oversized of ["main", "variation"]) {
     await screen.click("Paste PGN");
     await screen.paste("too long");
     await screen.click("Import PGN branches");
-    assert.equal(draft.moves, anchor.moves, "no branch is dispatched");
-    assert.deepEqual(draft, before);
-    assert.equal(screen.document.querySelector("textarea").value, "too long");
-    assert.match(screen.document.querySelector('[role="alert"]').textContent, /1024/);
-    assert.equal(screen.button("View imported branch 1"), undefined);
+    const imported = [draft.moves, ...draft.variations];
+    assert.deepEqual(imported[oversized === "main" ? 0 : 1], [...anchor.moves, ...fragment]);
+    assert.deepEqual(imported[oversized === "main" ? 1 : 0], ["e2e4", "e7e5"]);
+    assert.equal(screen.document.querySelector('[role="alert"]'), null);
+    assert.ok(screen.button("View imported branch 1"));
     await screen.paste("corrected");
     await screen.click("Import PGN branches");
     assert.deepEqual(attempts, ["too long", "corrected"]);
@@ -1346,4 +1345,25 @@ test("mounted reply preview retains its physical delivery after closing the edit
     assert.equal(requests.length, 2, "only the latest edit resumes");
     assert.match(screen.document.body.textContent, /Finish the current Study exercise/);
   } finally { gate.resolve(); }
+});
+
+test("a single-entry PGN picker waits for selection and reads the last game of a 100 MiB file", async t => {
+  const screen = await mount(t, 'export { PgnPicker } from "./src/pgn_picker.jsx"');
+  const chosen = [];
+  await screen.render("PgnPicker", { label: "Puzzle PGN", scope: "dataset", onChoose: text => chosen.push(text) });
+  const block = new Blob(["x".repeat(1024 * 1024)]);
+  const last = '[Event "Last"]\n\n1. d4 d5 *';
+  const file = new Blob(["1. e4 {", ...Array(100).fill(block), "} e5 *\n\n", last]);
+  const input = screen.document.querySelector('input[type=file]');
+  Object.defineProperty(input, "files", {value:[file]});
+  await act(async () => input.dispatchEvent(new screen.window.Event("change", { bubbles: true })));
+  const number = await screen.until(() => screen.document.querySelector('input[type=number]'), "game number");
+  assert.deepEqual(chosen, []);
+  await act(async () => {
+    number.value = "2";
+    number.dispatchEvent(new screen.window.Event("input", { bubbles: true }));
+  });
+  await screen.click("Use selected game");
+  await screen.until(() => chosen.length, "selection");
+  assert.deepEqual(chosen, [last]);
 });

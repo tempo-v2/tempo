@@ -4,7 +4,7 @@ use crate::{
     catalog, chess,
     db::interactive::opening_authoring,
     opening_variants::{
-        self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line_bounded,
+        self, Basis, DatasetChanged, Line, Scope, UnownedScope, basis, insert_line_bounded,
         prepare_lines, resolve,
     },
     optional_read::{self, Reader, Unavailable},
@@ -215,18 +215,10 @@ fn prepare_edit(
             priority: None,
         });
     }
-    ensure!(
-        draft.pgn.len() <= 16_384,
-        "Enter one continuation up to 16 KiB."
-    );
     let game = chess::parse_gap_pgn(&draft.pgn)?;
     let mut routes = vec![game.main];
     routes.extend(game.variations);
     let route = &routes[0];
-    ensure!(
-        route.moves.len() <= PLY_LIMIT,
-        "Enter a legal continuation after the selected position."
-    );
     disclosure.route(route, stopped)?;
     let mut priority = None;
     let mut scoped_gap = None;
@@ -323,7 +315,7 @@ fn prepare_edit(
     }
     for mut route in routes {
         ensure!(!stopped(), "Variant preparation expired.");
-        ensure!(route.moves.len() > start_at && route.moves.len() <= PLY_LIMIT
+        ensure!(route.moves.len() > start_at
             && route.fen == prefix.fen && route.moves.get(..start_at) == Some(prefix.moves.as_slice()),
             "Every imported branch must continue the recorded lead-in.");
         disclosure.route(&route, stopped)?;
@@ -633,7 +625,6 @@ fn discard_identity(input: &Save) -> Result<String> {
         input.command.len() == 64 && input.command.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid variant save identity."
     );
-    ensure!(input.draft.pgn.len() <= 16_384, "Enter one continuation up to 16 KiB.");
     ensure!(
         serde_json::to_vec(&input.draft.address)?.len() <= 4096,
         "Invalid variant save address."

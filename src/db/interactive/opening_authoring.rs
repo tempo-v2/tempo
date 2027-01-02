@@ -165,6 +165,36 @@ impl SaveIdentity {
     }
 }
 
+mod publication;
+pub(crate) use publication::{Publisher, reclaim_addition, next_addition};
+
+fn destination_for(tx:&Connection,plan:&OpeningPlan,destination:Option<&OpeningDestination>,source:Option<&str>)->Result<Option<String>> {
+    let repertoire = match (destination, source) {
+        (Some(OpeningDestination::Existing { repertoire_id }), None) => {
+            catalog::existing_repertoire(tx, repertoire_id, &plan.color).map_err(|error| {
+                if error.is::<catalog::MissingRepertoire>() {
+                    InvalidSave(error.to_string()).into()
+                } else {
+                    error
+                }
+            })?;
+            Some(repertoire_id.clone())
+        }
+        (Some(OpeningDestination::New) | None, None) => None,
+        (None, Some(source)) => Some(catalog::branch_repertoire(tx, source, &plan.color)?),
+        (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
+    };
+    Ok(repertoire)
+}
+
+fn record(tx:&Connection,identity:Option<&SaveIdentity>,result:&SavedOpening)->Result<()> {
+    if let Some(identity) = identity {
+        let reply = serde_json::json!({ "fingerprint": identity.fingerprint, "result": result });
+        opening_replacement::record_receipt(tx, &identity.key, &reply)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_in_destination(
     db: &mut Connection,
     plan: &OpeningPlan,
@@ -191,21 +221,7 @@ pub(crate) fn apply_in_destination(
         let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
         crate::study_disclosure::check_opening_positions(positions, &withheld)?;
     }
-    let repertoire = match (destination, source) {
-        (Some(OpeningDestination::Existing { repertoire_id }), None) => {
-            catalog::existing_repertoire(&tx, repertoire_id, &plan.color).map_err(|error| {
-                if error.is::<catalog::MissingRepertoire>() {
-                    InvalidSave(error.to_string()).into()
-                } else {
-                    error
-                }
-            })?;
-            Some(repertoire_id.clone())
-        }
-        (Some(OpeningDestination::New) | None, None) => None,
-        (None, Some(source)) => Some(catalog::branch_repertoire(&tx, source, &plan.color)?),
-        (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
-    };
+    let repertoire = destination_for(&tx,plan,destination,source)?;
     let budget = online_positions.map(|_| ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
     let before = tx.total_changes();
     let result = apply_line(&tx, plan, repertoire.as_deref(), budget)?;
@@ -213,10 +229,7 @@ pub(crate) fn apply_in_destination(
         let remaining = budget.map(|limit| limit.saturating_sub((tx.total_changes() - before) as usize));
         apply_line(&tx, branch, Some(&result.repertoire.id), remaining)?;
     }
-    if let Some(identity) = identity {
-        let reply = serde_json::json!({ "fingerprint": identity.fingerprint, "result": result });
-        opening_replacement::record_receipt(&tx, &identity.key, &reply)?;
-    }
+    record(&tx,identity,&result)?;
     tx.commit()?;
     Ok(result)
 }
@@ -861,7 +874,7 @@ mod tests {
                  WHERE (repertoire,color)=(m.repertoire,m.color)
              ) AND (coalesce(m.title,(SELECT title FROM cards WHERE id=?1)),
                     coalesce(m.context,(SELECT context FROM cards WHERE id=?1))) IS NOT (?2,?3)",
-                (&card, "Legacy query negative", &plan.cards[0].context),
+                (&card, "Legacy query negative", &plan.cards[0].context_json()?),
             )?,
             1
         );

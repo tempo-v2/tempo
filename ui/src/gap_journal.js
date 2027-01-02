@@ -53,12 +53,9 @@ export function draftIdentity(pgn, anchor, replacements) {
 }
 
 export function draftDigest(identity) {
-  // Cover the 128 KiB authoring PGN and its encoded draft metadata, with a finite local budget.
-  const maximumBytes = 256 * 1024;
-  if (identity.length > maximumBytes) return null;
   try {
     const bytes = new TextEncoder().encode(identity);
-    return bytes.length <= maximumBytes ? bytesToHex(sha256(bytes)) : null;
+    return bytesToHex(sha256(bytes));
   } catch {
     return null;
   }

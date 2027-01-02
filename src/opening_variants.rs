@@ -11,7 +11,6 @@ use std::{
 };
 
 const LINE_LIMIT: usize = 100;
-pub(crate) const PLY_LIMIT: usize = 200;
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -240,7 +239,7 @@ fn explicit_replies(color: &str, lines: &[Line]) -> Result<BTreeMap<String, Repl
     let mut anchors = BTreeMap::new();
     for line in lines {
         ensure!(
-            line.start_at < line.route.moves.len() && line.route.moves.len() <= PLY_LIMIT,
+            line.start_at < line.route.moves.len(),
             "Supply an alternate move or continuation of at most 200 plies."
         );
         if line.replaces {
@@ -371,7 +370,7 @@ pub(crate) fn has_local_coverage_address(db: &Connection, variant: &str, positio
 }
 
 fn local_reply_addresses(line: &Line, color: &str) -> Result<BTreeSet<String>> {
-    ensure!(line.route.moves.len() <= PLY_LIMIT && line.start_at < line.route.moves.len(),
+    ensure!(line.start_at < line.route.moves.len(),
         "Invalid saved variant route");
     let mut positions = BTreeSet::new();
     walk(&line.route, |board, movement, ply| {
@@ -567,7 +566,7 @@ fn resolve_lines(
 }
 
 fn limit_to_reply(route: &mut chess::Route, ply: usize) -> Result<()> {
-    ensure!(ply < PLY_LIMIT && ply < route.moves.len(), "Variant replacement is incomplete.");
+    ensure!(ply < route.moves.len(), "Variant replacement is incomplete.");
     route.moves.truncate(ply + 1);
     Ok(())
 }

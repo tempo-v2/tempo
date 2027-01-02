@@ -121,8 +121,7 @@ pub(crate) async fn compile_resumable(
         ensure!(!checkpoint().await, OpeningProjectionExpired);
         ensure!(
             matches!(line.color.as_str(), "white" | "black")
-                && line.start_at < line.route.moves.len()
-                && line.route.moves.len() <= chess::MAX_PLIES,
+                && line.start_at < line.route.moves.len(),
             "Invalid saved opening route scope"
         );
         let start = chess::position(&line.route.fen)?;

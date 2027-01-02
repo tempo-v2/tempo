@@ -295,7 +295,7 @@ pub(crate) fn apply(db: &mut Connection, command: Command, now: i64) -> Result<D
                         line,
                         &scope.repertoire,
                         &scope.color,
-                        catalog::MAX_PUBLISHED_ROUTE_BYTES,
+                        super::CAPTURE_BYTES,
                     ),
                     |row| row.get(0),
                 )?;
@@ -366,7 +366,7 @@ impl Scope {
         let content = db.query_row(
             "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at
              FROM active_opening_routes WHERE (id,repertoire_id,color)=(?1,?2,?3)",
-            (line, &self.repertoire, &self.color, catalog::MAX_PUBLISHED_ROUTE_BYTES),
+            (line, &self.repertoire, &self.color, super::CAPTURE_BYTES),
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
         ).optional()?;
         let Some((route, start_at)) = content else {
@@ -375,7 +375,6 @@ impl Scope {
         let route = route.ok_or(Preparing)?;
         let remaining = super::CAPTURE_BYTES - route.len();
         let route: chess::Route = serde_json::from_str(&route)?;
-        ensure!(route.moves.len() <= chess::MAX_PLIES, "invalid route length");
         let board = chess::position(&route.fen)?;
         Ok(CardsCapture::Exact(Box::new(ExactCards {
             route, start_at, remaining, board, ply: 0, complete: true,

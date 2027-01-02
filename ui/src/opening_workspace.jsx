@@ -1,3 +1,4 @@
+import { PgnPicker } from "./pgn_picker.jsx";
 import { arrowBrush } from "./arrow_presentation.js";
 import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -82,8 +83,8 @@ export function AnalysisPgn({ route, color, value, onChange, disabled, open, onO
   return <div className="analysis-pgn">
     {!compact && <LichessAnalysis route={route} color={color} opening fromCurrentPosition onOpen={() => { reveal(); onExternal?.(); }} />}
     {!shown && <button type="button" onClick={reveal}>Paste PGN</button>}
-    {shown && <label>{compact ? "Continuation or full PGN" : "Paste PGN from Lichess"} <textarea value={value ?? ""} disabled={disabled}
-      onInput={event => onChange(event.target.value)} /></label>}
+    {shown && <PgnPicker label="Upload continuation PGN" onChoose={onChange} disabled={disabled} scope={pgnRouteIdentity(route)}><label>{compact ? "Continuation or full PGN" : "Paste PGN from Lichess"} <textarea value={value ?? ""} disabled={disabled}
+      onInput={event => onChange(event.target.value)} /></label></PgnPicker>}
   </div>;
 }
 

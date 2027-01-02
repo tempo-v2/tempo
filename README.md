@@ -132,7 +132,11 @@ After a brief pause, a newly accepted Good loads the next card. If that
 load fails, Retry sends only Next. Returning to a saved answer shows its
 result without advancing. Board sounds can be changed in Settings on
 desktop and private web. Each browser origin saves its own sound preference.
-Game, opening, and puzzle PGN uploads accept up to 64 MiB. Games parses archives one game at a time.
+Games imports all records in a PGN file and checkpoints batches on this device.
+Openings offers **Load all games and variations** for collections with a shared
+starting position. For a single puzzle, game review or continuation, select
+the game number. Move editors read tags, moves and variations and omit comments.
+Use the notes importer for annotated repertoire notes.
 
 Use **Capture** in the header or beside **Puzzle library** to paste a
 Chess.com puzzle PGN, a Lichess puzzle PGN, or a Lichess puzzle ID. A
@@ -242,13 +246,17 @@ for test entry points. Managed package qualification rehearses the sealed
 package against a consistent copy of the installed database. Browser
 automation and archived replay suites are retired.
 
-## Offline large content saves
+## Saving opening lines
 
-If the browser reports that an opening save exceeds its row budget, stop the
-service and run `tempo import-content DATABASE opening INPUT.json` with the same
-opening save payload (name, color, route and destination). The `tactic` form
-takes the same PGN and name input as the browser. These commands hold the
-service's database lock and use the same atomic validation and conflict checks.
+**Add line** stages larger drafts in batches. A successful save makes the
+branches available together. If a reply conflicts, review the proposed and
+existing moves. Remove the unwanted branch or use the separate replacement
+preview where offered. A failed Add line leaves the published replies intact.
+Retry an interrupted save with its original request. A completed request
+returns the original receipt. Study preparation can finish after the save.
+
+The stopped-service `tempo import-content` command remains available for
+existing opening and tactic JSON exports.
 
 Openings → Gaps saves large continuations online in bounded batches. Tempo
 validates the full PGN first. Each batch's content and checkpoint commit together.

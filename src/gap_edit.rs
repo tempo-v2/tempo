@@ -176,10 +176,6 @@ fn build_with_disclosure(
     mut disclosure: Option<&mut Disclosure>,
 ) -> Result<(Edit, Vec<String>)> {
     ensure!(!stopped(), writer::Unavailable);
-    ensure!(
-        draft.pgn.len() <= 128 * 1024,
-        "Paste one PGN up to 128 KiB."
-    );
     let (scan, mut revision, gap) = if let Some(repertoire) = &draft.priority_repertoire {
         if let Some(disclosure) = disclosure.as_deref_mut() {
             match coverage::priority::authoring_proof(c, &draft.report, draft.gap, &disclosure.withheld)? {
@@ -220,15 +216,6 @@ fn build_with_disclosure(
     let game = chess::read_gap_pgn(GapPgnInput {
         bytes: draft.pgn.as_bytes(),
         stopped,
-    })
-    .map_err(|error| {
-        if error.is::<chess::ExpandedPgn>() {
-            anyhow::anyhow!(
-                "This PGN expands to too many variations. Split it into smaller continuations."
-            )
-        } else {
-            error
-        }
     })?;
     let mut plans = vec![];
     let mut included = HashSet::new();
@@ -450,7 +437,7 @@ fn describe_conflict(
     let mut transposition = false;
     let mut proposals = BTreeMap::<&str, (Reply, bool)>::new();
     for card in cards {
-        let route: chess::Route = serde_json::from_str(&card.context)?;
+        let route: chess::Route = serde_json::from_str(&card.context_json()?)?;
         let different = saved_route
             .as_ref()
             .map(|saved| same_route(saved, &route))

@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt } from "./api.js";
-import { analysisBranchesPgn, MAX_PLIES } from "./analysis_pgn.js";
+import { analysisBranchesPgn } from "./analysis_pgn.js";
 import { position } from "./board.jsx";
 import { useNotifications } from "./notifications.jsx";
 import {
@@ -15,13 +15,12 @@ import { TacticCapture } from "./tactic_capture.jsx";
 export function PasteSave({ mode, dataset, fen, moves, color, line, onClose, withheld }) {
   const [draft] = useState(() => {
     const start = position({ fen, moves });
-    if (!dataset || !line?.length || line.length > MAX_PLIES || start.turn() !== color[0]) return null;
+    if (!dataset || !line?.length || start.turn() !== color[0]) return null;
     if (mode === "card") return {
       dataset, pgn: analysisBranchesPgn(start.fen(), [line]),
       format: "generic_pgn", first_move_is_setup: false,
     };
     const route = { fen, moves: [...moves, ...line] };
-    if (route.moves.length > MAX_PLIES) return null;
     return { ...route, color, dataset, start_at: moves.length, source: "game",
       continuationId: crypto.randomUUID() };
   });

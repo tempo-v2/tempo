@@ -1463,7 +1463,6 @@ async fn capture_authored_rows(
         let Some(r) = rows.next()? else { break };
 
         let route_bytes: usize = r.get::<_, Option<_>>(4)?.ok_or(Preparing)?;
-        ensure!(route_bytes <= crate::catalog::MAX_PUBLISHED_ROUTE_BYTES, Preparing);
         bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
         ensure!(bytes <= CAPTURE_BYTES, Preparing);
         let id = r.get_ref(0)?.as_str()?;

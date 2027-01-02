@@ -747,15 +747,17 @@ struct PgnInput {
     pgn: String,
     #[serde(default)]
     variations: bool,
+    #[serde(default)]
+    collection: bool,
 }
 
 static GAME_PREVIEW: Semaphore = Semaphore::const_new(1);
-const GAME_PREVIEW_LIMIT: usize = 2 * 1024 * 1024 + 4096;
+const GAME_PREVIEW_LIMIT: usize = PGN_BODY_LIMIT;
 static OPENING_PREVIEW: Semaphore = Semaphore::const_new(1);
 static TACTIC_IMPORT_PREVIEW: Semaphore = Semaphore::const_new(1);
 const PGN_DEADLINE: Duration = Duration::from_secs(10);
-const PGN_BODY_LIMIT: usize = uploads::MAX_PGN * 2 + 4096;
-const TACTIC_PGN_BODY_LIMIT: usize = tactic_import::MAX_PGN + 4096;
+const PGN_BODY_LIMIT: usize = 128 * 1024 * 1024 + 4096;
+const TACTIC_PGN_BODY_LIMIT: usize = PGN_BODY_LIMIT;
 
 async fn preview_opening(request: Request) -> Response {
     preview_one_pgn(request, false).await
@@ -787,18 +789,19 @@ async fn preview_one_pgn(request: Request, game_review: bool) -> Response {
             Ok(input) => input,
             Err(error) => return Ok(error.into_response()),
         };
-        ensure!(input.pgn.len() <= uploads::MAX_PGN, "PGN exceeds 64 MiB");
         ensure!(!input.pgn.trim().is_empty(), "enter a PGN");
         let reader = PreviewInput { bytes: input.pgn.as_bytes(), deadline, cancelled: Some(cancelled) };
         if game_review {
-            ensure!(input.pgn.len() <= 1024 * 1024, "Paste one game up to 1 MiB.");
             let game = chess::preview_game(reader)?;
-            ensure!((1..=1024).contains(&game.main.moves.len()), "Expected 1 to 1024 half-moves.");
+            ensure!(!game.main.moves.is_empty(), "Expected a game with moves.");
             let name = |key| game.tags.get(key).filter(|name| name.len() <= 256);
             return Ok(Json(json!({"route": game.main, "white": name("White"), "black": name("Black")})).into_response());
         }
+        if input.collection {
+            let routes = chess::opening_collection(reader)?;
+            return Ok(Json(json!({"routes":routes})).into_response());
+        }
         if input.variations {
-            ensure!(input.pgn.len() <= 128 * 1024, "Paste PGN up to 128 KiB.");
             let parsed = chess::read_gap_pgn(reader)?;
             return Ok(Json(json!({"main": parsed.main, "variations": parsed.variations})).into_response());
         }
@@ -905,7 +908,6 @@ async fn puzzle_import_options(request: Request) -> Response {
             Ok(input) => input,
             Err(error) => return Ok(error.into_response()),
         };
-        tactic_import::ensure_pgn_size(&input.source.pgn)?;
         if input.include_starts {
             return Ok(Json(tactic_import::start_options(&input.source, deadline, cancelled)?).into_response());
         }
@@ -1670,7 +1672,7 @@ async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next:
     .await
 }
 
-async fn receive_games_pgn(
+async fn receive_authoring_window(
     State(slot): State<Arc<Semaphore>>,
     request: Request,
     next: Next,
@@ -2415,6 +2417,9 @@ async fn spar_report(
     Ok(op.call(admission, input).await.into_response())
 }
 fn browser_routes(app: &App) -> Router<App> {
+    // One physical intake window shared by opening authoring endpoints.
+    // Games and Tactics keep their independent admission slots.
+    let authoring_window = Arc::new(Semaphore::new(1));
     let preparation = app.study_preparation();
     Router::new()
         .route("/api/spar/review", get(spar_review_status).post(spar_review_start).layer(DefaultBodyLimit::max(2048)))
@@ -2560,15 +2565,21 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route(
             "/api/coverage/variants/preview",
-            post(http_analysis::preview_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+            post(http_analysis::preview_variant)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route(
             "/api/coverage/variants/compare",
-            post(http_analysis::compare_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+            post(http_analysis::compare_variant)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route(
             "/api/coverage/variants/save",
-            post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)),
+            post(http_analysis::save_variant)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
         .route("/api/coverage/{id}/gap", get(http_analysis::inspect_coverage_gap))
@@ -2585,25 +2596,35 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route(
             "/api/coverage/preview",
-            post(http_analysis::preview_gap_edit).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::preview_gap_edit)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route(
             "/api/coverage/correct",
-            post(http_analysis::correct_gap).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::correct_gap)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route(
             "/api/coverage/replace",
-            post(http_analysis::replace_gap).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::replace_gap)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route(
             "/api/coverage/save",
-            post(http_analysis::save_gap).layer(DefaultBodyLimit::max(800 * 1024)),
+            post(http_analysis::save_gap)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)),
         )
         .route(
             "/api/coverage/save/{command}",
             get(http_analysis::gap_save_progress),
         )
-        .route("/api/openings", post(save_opening))
+        .route("/api/openings", post(save_opening)
+                .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
+                .layer(middleware::from_fn_with_state(authoring_window.clone(), receive_authoring_window)))
         .route(
             "/api/openings/maia",
             post(http_analysis::opening_maia).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -2753,7 +2774,7 @@ fn browser_routes(app: &App) -> Router<App> {
                 .layer(DefaultBodyLimit::max(PGN_BODY_LIMIT))
                 .layer(middleware::from_fn_with_state(
                     app.games_pgn_receive(),
-                    receive_games_pgn,
+                    receive_authoring_window,
                 )),
         )
         .route("/api/games/jobs/{id}/retry", post(retry_job))
@@ -4732,7 +4753,8 @@ mod preview_tests {
     async fn ordinary_multi_branch_save_requires_exact_identity_and_replays() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("opening-branch-save.sqlite3");
-        let db = Database::init(&database)?;
+        let mut db = Database::init(&database)?;
+        while !queue_store::seed_batch(&mut db)? {}
         let dataset = db::dataset(&db)?;
         let writer = writer::Writer::start(db, None)?;
         let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
@@ -4746,6 +4768,9 @@ mod preview_tests {
                 "route":{"fen":chess::fen(&chess::position("")?),"moves":["e2e4","c7c5","g1f3"]},"start_at":0,
                 "variations":[{"fen":chess::fen(&chess::position("")?),"moves":["e2e4","e7e5","g1f3"]}],
                 "destination":{"kind":"new"}});
+            // Twelve distinct branches exceed the former 128-change ceiling.
+            command["variations"] = json!(["e7e5","e7e6","a7a6","a7a5","b7b6","b7b5","d7d6","d7d5","g7g6","g7g5","h7h6"]
+                .map(|reply| json!({"fen":command["route"]["fen"],"moves":["e2e4",reply,"g1f3"]})));
             let post = |body: &Value| client.post(&url).json(body).send();
             let response = post(&command).await?;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -4760,7 +4785,20 @@ mod preview_tests {
             let accepted: Value = post(&command).await?.error_for_status()?.json().await?;
             let book = accepted["repertoire"]["id"].as_str().context("saved repertoire")?;
             let db = Database::read(&database)?;
-            assert_eq!(db.query_row("SELECT count(*) FROM openings WHERE repertoire_id=?1", [book], |row| row.get::<_, usize>(0))?, 2);
+            assert_eq!(db.query_row("SELECT count(*) FROM openings WHERE repertoire_id=?1", [book], |row| row.get::<_, usize>(0))?, 12);
+            // The receipt must be durable even with the maintenance worker stopped.
+            assert_eq!(db.query_row("SELECT count(*) FROM opening_addition WHERE published=1",[],|r|r.get::<_,usize>(0))?,1);
+            let (stop, shutdown) = tokio::sync::watch::channel(false);
+            let (wake,worker) = opening_reply_job::start(database.clone(), writer.clone(), shutdown)?;
+            for _ in 0..200 {
+                if !db.query_row("SELECT EXISTS(SELECT 1 FROM opening_addition)",[],|r|r.get::<_,bool>(0))? { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.send_replace(true);
+            wake.notify();
+            worker.join().expect("opening projection worker");
+            assert_eq!(db.query_row("SELECT count(*) FROM current_opening_cards c JOIN prepared_queue q ON q.card_id=c.id WHERE c.repertoire_id=?1 AND q.active", [book], |row| row.get::<_,usize>(0))?,13);
+            assert_eq!(db.query_row("SELECT count(*) FROM opening_addition", [], |row|row.get::<_,usize>(0))?,0);
             let identity = serde_json::from_value::<SaveOpening>(command.clone())?.identity()?.context("receipt identity")?;
             assert!(identity.replay(&db)?.is_some());
             drop(db);
@@ -7500,7 +7538,7 @@ mod preview_tests {
         ));
         let blank = json!({"dataset":dataset,"request":different,"username":"Learner","pgn":"\u{0085}"});
         assert_eq!(upload(routes.clone(), &blank).await?, (
-            StatusCode::UNPROCESSABLE_ENTITY, refused(different, "Enter games PGN up to 64 MiB."),
+            StatusCode::UNPROCESSABLE_ENTITY, refused(different, "Enter games PGN."),
         ));
         let mut stale = invalid.clone();
         stale["dataset"] = json!("stale");

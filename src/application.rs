@@ -583,7 +583,7 @@ impl EditOpeningOperation {
 }
 
 pub(super) struct SaveOpeningOperation {
-    save: Command<commands::OpeningSave, catalog::SavedOpening>,
+    save: db::interactive::opening_authoring::Publisher,
     content_preparation: Arc<Semaphore>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     receipts: opening_reads::SaveReceipts,

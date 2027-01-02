@@ -225,8 +225,7 @@ fn hydrate(
         (1..=MAX_TARGETS).contains(&targets.len())
             && targets.first().is_some_and(|(_, first)| first == card)
             && targets.windows(2).all(|pair| pair[0].0 < pair[1].0)
-            && targets.last().map(|target| target.0) == template.steps.last().map(|step| step.ply)
-            && template.steps.len() <= chess::MAX_PLIES / 2 + 1,
+            && targets.last().map(|target| target.0) == template.steps.last().map(|step| step.ply),
         ContextUnavailable
     );
     let first_ply = template.steps.first().map(|step| step.ply);
@@ -789,7 +788,7 @@ pub(crate) fn blind_positions(
              FROM issued CROSS JOIN json_each(issued.payload,'$.steps') s
              WHERE json_type(issued.payload,'$.steps')='array'
                AND json_type(issued.payload,'$.content')='array'
-               AND json_array_length(issued.payload,'$.steps') BETWEEN 1 AND ?6
+               AND json_array_length(issued.payload,'$.steps') > 0
                AND json_array_length(issued.payload,'$.steps')=json_array_length(issued.payload,'$.content')
                AND s.key>=?3
          )
@@ -799,7 +798,7 @@ pub(crate) fn blind_positions(
          FROM steps ORDER BY ply",
     )?;
     let mut issued = issued.query((id, MAX_EXERCISE_BYTES, index, prefix_recall,
-        current_shown, chess::MAX_PLIES / 2 + 1))?;
+        current_shown))?;
     let mut positions = Vec::new();
     let mut prefix = None;
     let mut next = index;
@@ -1537,7 +1536,7 @@ pub(crate) fn first_guesses(
             CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.steps[' || q.idx || '].fen') END
          FROM (SELECT occurrence,run,revision,action,reply,
                    CASE WHEN typeof(json_extract(reply,'$.view.opening.index'))='integer'
-                       AND json_extract(reply,'$.view.opening.index') BETWEEN 0 AND ?4
+                       AND json_extract(reply,'$.view.opening.index') >= 0
                      THEN json_extract(reply,'$.view.opening.index') END AS idx
                FROM page) q
          LEFT JOIN opening_session_receipt p ON p.run=q.run AND p.revision=q.revision-1
@@ -1558,7 +1557,7 @@ pub(crate) fn first_guesses(
               AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.index')=q.idx
               AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.role') IN ('scheduled','recall')))
          ORDER BY q.occurrence")?;
-    let mut rows = query.query((after, through, floor, chess::MAX_PLIES))?;
+    let mut rows = query.query((after, through, floor))?;
     let mut end = through;
     let mut guesses = Vec::new();
     while let Some(row) = rows.next()? {

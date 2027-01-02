@@ -103,6 +103,7 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
         AND NOT EXISTS(SELECT 1 FROM trend_wait w WHERE w.game=trend_game.game);",
     )?;
     super::install_schema_127(&tx)?;
+    super::pgn_schema::install(&tx)?;
     check(&tx)?;
     super::install_review_layout(&tx)?;
     super::install_defaults_layout(&tx)?;

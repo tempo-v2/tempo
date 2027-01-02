@@ -86,10 +86,10 @@ impl Step {
 pub(crate) fn current_line(db: &Connection, line: &str, version: &str) -> Result<bool> {
     let route = db
         .query_row(
-            "SELECT CASE WHEN octet_length(o.canonical_route)<=?2 THEN o.canonical_route END
+            "SELECT o.canonical_route
              FROM active_opening_route_identity i CROSS JOIN openings o ON o.id=i.id
              WHERE i.id=?1",
-            (line, MAX_PUBLISHED_ROUTE_BYTES),
+            [line],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
@@ -136,7 +136,7 @@ pub(crate) async fn prepare(
     mut check: impl AsyncFnMut() -> Result<()>,
 ) -> Result<Prepared> {
     ensure!(
-        (1..=chess::MAX_PLIES).contains(&route.moves.len()) && matches!(color, "white" | "black"),
+        !route.moves.is_empty() && matches!(color, "white" | "black"),
         RouteUnavailable
     );
     let budget = (*remaining).min(MAX_BYTES);

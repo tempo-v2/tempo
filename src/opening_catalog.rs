@@ -117,20 +117,32 @@ pub(crate) fn stage_route(
         "Staged route has the wrong practice color"
     );
     let (id, _) = catalog::opening_destination(db, route, Some(repertoire))?;
-    catalog::insert_line_payload(db, route, repertoire, &id, true)?;
+    stage_addition(db, repertoire, color, generation, route, &id)?;
+    Ok(id)
+}
+
+pub(crate) fn stage_addition(
+    db: &Connection, repertoire: &str, color: &str, generation: i64,
+    route: &OpeningPlan, id: &str,
+) -> Result<()> {
+    if stage_line_exists(db, repertoire, color, generation, id)? {
+        return Ok(());
+    }
+    catalog::insert_line_payload(db, route, repertoire, id, true)?;
     db.execute(
         "INSERT INTO opening_catalog_line
          SELECT repertoire_id,color,?3,id,drill_root,drill_path
          FROM opening_drill_path_input WHERE (repertoire_id,color,id)=(?1,?2,?4)
          ON CONFLICT DO NOTHING",
-        (repertoire, color, generation, &id),
+        (repertoire, color, generation, id),
     )?;
     db.execute(
         "INSERT INTO opening_catalog_route_label(generation,line,name) VALUES(?1,?2,?3)
          ON CONFLICT DO NOTHING",
-        (generation, &id, &route.name),
+        (generation, id, &route.name),
     )?;
-    Ok(id)
+    anyhow::ensure!(stage_line_exists(db, repertoire, color, generation, id)?, catalog::RouteUnavailable);
+    Ok(())
 }
 
 /// Change a disposable fixture's route payload and its derived membership

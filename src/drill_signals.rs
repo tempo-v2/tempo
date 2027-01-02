@@ -1,6 +1,6 @@
 //! Compose addressed Games and Maia facts for the opponent's current fork.
 use crate::{chess, drill_routes::Move, games::miss_counts as game_misses, maia_model};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
 
@@ -20,10 +20,6 @@ pub fn branches(
     let root = chess::fen(&board);
     let mut history = maia_model::History::default();
     history.push(&board);
-    ensure!(
-        prefix.len() <= chess::MAX_PLIES,
-        "Drill route exceeds ply limit"
-    );
     for step in prefix {
         let movement = chess::parse_move(&board, step)?;
         board.play_unchecked(movement);

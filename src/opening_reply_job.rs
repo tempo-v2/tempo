@@ -731,6 +731,11 @@ fn stage(
 }
 
 fn cleanup(read: &Connection, writer: &Writer, shutdown: &watch::Receiver<bool>) -> Result<bool> {
+    if let Some(generation) = db::interactive::opening_authoring::next_addition(read)? {
+        return writer.recovery_until(Instant::now()+Duration::from_secs(2),shutdown,move |db| {
+            db::interactive::opening_authoring::reclaim_addition(db,generation)
+        });
+    }
     let job = read
         .query_row(
             "SELECT command,repertoire,color,prune_generation,state='saved' FROM opening_reply_job
