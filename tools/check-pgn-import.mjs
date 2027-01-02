@@ -92,6 +92,15 @@ try {
   assert.deepEqual(await post("openings",save),saved);
   assert.equal(query("SELECT count(*) AS n FROM authored_openings")[0].n,moves.length+1);
   console.log("Restart and receipt replay passed");
+  const mixed = await post("openings/pgn", {collection:true, pgn:
+    '1. d4 d5 *\n\n[SetUp "1"]\n[FEN "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"]\n\n1... c5 *'});
+  assert.equal(mixed.routes.length,2);
+  assert.notEqual(mixed.routes[0].fen,mixed.routes[1].fen);
+  const separate = {...save, name:"Different starts", request:crypto.randomUUID(),
+    route:mixed.routes[0], variations:mixed.routes.slice(1)};
+  await post("openings",separate);
+  assert.equal(query("SELECT count(*) AS n FROM authored_openings")[0].n,moves.length+3);
+  console.log("Mixed starting positions published together");
   let jobs=0;
   async function archive(pgn) {
     const cmd={dataset,username:"Learner",request:crypto.randomUUID(),pgn};

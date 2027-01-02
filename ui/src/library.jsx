@@ -488,13 +488,30 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const currentDraftTool = useRef(draftToolAddress);
   useLayoutEffect(() => { currentDraftTool.current = draftToolAddress; }, [draftToolAddress]);
 
-  function useAnalyzedDraft(moves, variations = draft.variations) {
+  // Retained single-position drafts store alternatives as move arrays.
+  function alternativeRoutes() {
+    return (draft.variations ?? []).map(branch =>
+      Array.isArray(branch) ? { fen: draft.fen, moves: branch } : branch);
+  }
+  function mergeAtCurrentPosition(incoming) {
+    const routes = alternativeRoutes();
+    const [selected, ...alternatives] = mergeAnalysisBranches(
+      [draft.moves, ...routes.filter(r => r.fen === draft.fen).map(r => r.moves)], incoming);
+    if (selected) editDraft({ ...draft, moves: selected, variations: [
+      ...alternatives.map(moves => ({ fen: draft.fen, moves })),
+      ...routes.filter(r => r.fen !== draft.fen),
+    ] });
+  }
+  function showAlternative(index) {
+    const routes = alternativeRoutes();
+    const [selected] = routes.splice(index, 1);
+    editDraft({ ...draft, ...selected, variations: [{ fen: draft.fen, moves: draft.moves }, ...routes] });
+  }
+  function useAnalyzedDraft(moves, variations = []) {
     if (!mounted.current || document.hidden || !draftToolAddress.enabled || currentDraftTool.current !== draftToolAddress) return;
     if ([moves, ...(variations ?? [])].some(branch => branch.length < draft.start_at ||
         draft.moves.slice(0, draft.start_at).some((move, index) => branch[index] !== move))) return;
-    const [selected, ...alternatives] = mergeAnalysisBranches(
-      [draft.moves, ...(draft.variations ?? [])], [moves, ...(variations ?? [])]);
-    if (selected) editDraft({ ...draft, moves: selected, variations: alternatives });
+    mergeAtCurrentPosition([moves, ...(variations ?? [])]);
   }
 
   const draftAnalysis = useWorkspaceAnalysis({ game: draftGame, route: shownDraft,
@@ -512,9 +529,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     const played = play(board, move);
     sounds.play(moveCue(played, board));
     if (draft.moves[draftPly] === move) { setDraftCursor(draftPly + 1); return; }
-    const [selected, ...alternatives] = mergeAnalysisBranches(
-      [draft.moves, ...(draft.variations ?? [])], [[...shownDraft.moves, move]]);
-    editDraft({ ...draft, moves: selected, variations: alternatives });
+    mergeAtCurrentPosition([[...shownDraft.moves, move]]);
     setDraftCursor(draftPly + 1);
   }
 
@@ -594,11 +609,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     setDraft(next);
   }
   function keepWithout(index) {
-    const branches = [draft.moves, ...(draft.variations ?? [])];
+    const branches = [{ fen: draft.fen, moves: draft.moves }, ...alternativeRoutes()];
     if (!Number.isInteger(index) || !branches[index] || branches.length < 2) return;
     branches.splice(index, 1);
     setDraftError("");
-    editDraft({ ...draft, moves: branches[0], variations: branches.slice(1) });
+    editDraft({ ...draft, ...branches[0], variations: branches.slice(1) });
   }
   function conflictChoices() {
     if (!replyConflict) return null;
@@ -647,26 +662,23 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     signal.addEventListener("abort", cancel, { once: true });
     try {
       const unique = new Map();
-      let root;
       for await (const {start,end} of pgnBatches(blob, request.signal, undefined, 262144)) {
         progress("Loading openings " + Math.floor(100 * start / blob.size) + "%");
         const pgn = await moveText(blob.slice(start,end), request.signal);
         const body = await disposableAttempt("openings/pgn", { pgn, collection: true }, request.signal, AUTHORING_ATTEMPT_MS);
         for (const branch of body.routes) {
-          root ??= branch.fen;
-          if (branch.fen !== root) throw new Error("The selected games start at different positions. Select a game to load it separately.");
-          unique.set(branch.moves.join(" "), branch.moves);
+          unique.set(JSON.stringify([branch.fen, branch.moves]), branch);
         }
       }
       request.signal.throwIfAborted();
       if (!unique.size) throw new Error("No opening lines found.");
       if (!await detachGameDraft(request.signal) || request.signal.aborted) return;
       sounds.cancel();
-      const [moves,...variations] = unique.values();
+      const [first,...variations] = unique.values();
       setDraftBranch(null);
       setDraftCursor(null);
       setOpening(null);
-      setDraft({ ...draft, fen:root, moves, variations, start_at:0 });
+      setDraft({ ...draft, ...first, variations, start_at:0 });
       notify(unique.size + " distinct lines loaded. Review before saving.");
     } finally {
       signal.removeEventListener("abort",cancel);
@@ -804,7 +816,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     const saveId = continuationId ?? crypto.randomUUID();
     const request = saveRequest ?? {
       name: displayedName, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
-      ...(draft.variations?.length ? { variations: draft.variations.map(moves => ({ fen: draft.fen, moves })) } : {}),
+      ...(draft.variations?.length ? { variations: alternativeRoutes() } : {}),
       dataset: saveDataset, request: crypto.randomUUID(),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
@@ -1528,11 +1540,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
           {pgnImport}
           {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches" inert={draftComparing || undefined}>
             <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>
-            {draft.variations.map((moves, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
-              onClick={() => editDraft({ ...draft, moves, variations: [draft.moves, ...draft.variations.filter((_, i) => i !== index)] })}>
+            {draft.variations.map((_, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
+              onClick={() => showAlternative(index)}>
               View alternative {index + 1}</button>)}
             <button type="button" disabled={busy || holdDraft || !canUseDraftProfile} onClick={() =>
-              editDraft({ ...draft, moves: draft.variations[0], variations: draft.variations.slice(1) })}>Remove displayed branch from draft</button>
+              keepWithout(0)}>Remove displayed branch from draft</button>
           </section>}
           {drafting && <form onSubmit={save} inert={draftComparing || undefined}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}

@@ -17,7 +17,8 @@ parses each game, archives canonical moves and reports accepted and rejected
 counts. Capacity pressure keeps the current window retryable.
 
 Openings bulk preview uses 256 KiB targets and collects distinct Chess routes
-sharing a starting FEN. A draft contains the main route, alternatives, side,
+with their own starting positions. A continuation still requires the same
+starting position and lead-in. A draft contains the main route, alternatives, side,
 destination, start ply and name. Add line checks dataset, request fingerprint,
 destination, Study disclosure and the learner reply at each position. A
 conflict identifies the conflicting move and branch. No automatic replacement

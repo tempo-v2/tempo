@@ -1367,3 +1367,31 @@ test("a single-entry PGN picker waits for selection and reads the last game of a
   await screen.until(() => chosen.length, "selection");
   assert.deepEqual(chosen, [last]);
 });
+
+test("Library bulk draft keeps each starting position when selecting and removing a branch", async t => {
+  const { screen, dataset, sounds } = await libraryScreen(t);
+  const board = new Chess();
+  board.move("e4");
+  const routes = [{ fen, moves:["d2d4","d7d5"] }, { fen:board.fen(), moves:["c7c5"] }];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    const { pathname } = new URL(path, "https://tempo.test");
+    if (pathname === "/api/context") return reply({ dataset });
+    if (pathname === "/api/openings/pgn") {
+      assert.equal(JSON.parse(options.body).collection, true);
+      return reply({ routes });
+    }
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis:"open", legacy_drafts_allowed:true });
+    return reply([]);
+  });
+  await screen.render("Library", { beginCreate:true, sounds, learnSide:"black" });
+  const input = screen.document.querySelector('.opening-import input[type="file"]');
+  const file = new Blob(['1. d4 d5 *\n\n[SetUp "1"]\n[FEN "' + board.fen() + '"]\n\n1... c5 *']);
+  Object.defineProperty(input, "files", { value:[file] });
+  await act(async () => input.dispatchEvent(new screen.window.Event("change", { bubbles:true })));
+  await screen.click("Load all games and variations");
+  await screen.click("View alternative 1");
+  assert.match(screen.document.body.textContent, /c5/);
+  await screen.click("Remove displayed branch from draft");
+  assert.match(screen.document.body.textContent, /d5/);
+  assert.ok(!screen.button("View alternative 1"));
+});
