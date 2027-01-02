@@ -1,7 +1,6 @@
 import { pgnBatches, moveText } from "./pgn_records.js";
-const MAX_PGN_BYTES = 64 * 1024 * 1024;
 // Match the Games PGN JSON ingress envelope, including escaping and identity.
-const MAX_UPLOAD_BODY_BYTES = MAX_PGN_BYTES * 2 + 4096;
+const MAX_UPLOAD_BODY_BYTES = 128 * 1024 * 1024 + 4096;
 
 export function fitsGameUploadBody(command, limit = MAX_UPLOAD_BODY_BYTES) {
   const { pgn } = command;
@@ -87,7 +86,7 @@ export function saveGameUpload(dataset, username, pgn) {
   // A lone UTF-16 surrogate serializes to an escape that the JSON decoder
   // cannot decode as Unicode. Apply preflight only to new, unsent commands.
   if (/[\uD800-\uDFFF]/u.test(pgn)) throw new Error("Enter valid Unicode PGN text.");
-  if (!fitsGameUploadBody(command)) throw new Error("The encoded PGN request is too large. Choose a smaller PGN.");
+  if (!fitsGameUploadBody(command)) return beginCollection(dataset, username, new Blob([pgn]));
   return retainGameUpload(command);
 }
 

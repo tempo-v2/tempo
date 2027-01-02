@@ -16,6 +16,8 @@ struct Batch {
     new: i64,
     lines: i64,
     replies: i64,
+    archived: Vec<String>,
+    retired: Vec<String>,
 }
 
 enum Step {
@@ -69,6 +71,8 @@ impl Batch {
             new,
             lines,
             replies,
+            archived: Vec::new(),
+            retired: Vec::new(),
         }))
     }
 
@@ -113,8 +117,12 @@ impl Batch {
                 let line=tx.query_row("SELECT line FROM opening_catalog_line WHERE (repertoire,color,generation)=(?1,?2,?3) AND line>?4 ORDER BY line LIMIT 1",
                     (rep,color,self.old,after),|r|r.get::<_,String>(0)).optional()?;
                 if let Some(line) = line {
-                    opening_catalog::stage_line(&tx, rep, color, self.new, &line)?;
-                    Step::Edges(line, 0)
+                    if self.archived.binary_search(&line).is_ok() {
+                        Step::Lines(line)
+                    } else {
+                        opening_catalog::stage_line(&tx, rep, color, self.new, &line)?;
+                        Step::Edges(line, 0)
+                    }
                 } else {
                     Step::Replies(String::new())
                 }
@@ -134,7 +142,11 @@ impl Batch {
                     query.query_map((rep, color, self.old, after), |row| row.get::<_, String>(0))?
                 {
                     let id = id?;
-                    opening_catalog::stage_reply(&tx, rep, color, self.new, &id, None)?;
+                    if self.retired.binary_search(&id).is_ok() {
+                        tx.execute("INSERT INTO opening_addition_retirement(generation,card) VALUES(?1,?2)",(self.new,&id))?;
+                    } else {
+                        opening_catalog::stage_reply(&tx, rep, color, self.new, &id, None)?;
+                    }
                     last = Some(id);
                 }
                 last.map_or(Step::Route(0), Step::Replies)
@@ -171,9 +183,15 @@ impl Batch {
                 let plan = self.plan(i);
                 let end = plan.cards.len().min(offset + 4);
                 let cards = &plan.cards[offset..end];
-                if let Err(mut error) =
-                    catalog::prepare_opening_write(&tx, plan, Some(rep), None, cards, false)
-                {
+                if let Err(mut error) = catalog::prepare_replacing_write(
+                    &tx,
+                    plan,
+                    Some(rep),
+                    None,
+                    cards,
+                    false,
+                    &self.retired,
+                ) {
                     if let Some(conflict) = error.downcast_mut::<catalog::OpeningConflict>()
                         && let Some(pair) = &mut conflict.replies
                     {
@@ -233,53 +251,130 @@ impl Batch {
                     Step::Finish
                 }
             }
-            Step::Finish => {
-                let withheld = study_disclosure::withheld_opening_positions(&tx)?;
-                check_positions(&self.input.positions, &withheld)?;
-                if let Some(dataset) = &self.input.dataset {
-                    ensure!(db::dataset(&tx)? == *dataset, Rejected::OtherDataset);
-                }
-                let dest = destination_for(
-                    &tx,
-                    &self.input.plan,
-                    self.input.destination.as_ref(),
-                    self.input.source.as_deref(),
-                )?;
-                ensure!(
-                    catalog::opening_destination(&tx, &self.input.plan, dest.as_deref())?
-                        == (self.root.clone(), rep.clone()),
-                    catalog::Stale
-                );
-                tx.execute("INSERT OR IGNORE INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,?2,?3)",(rep,color,&self.input.plan.name))?;
-                ensure!(
-                    opening_catalog::publish(
-                        &tx,
-                        rep,
-                        color,
-                        self.old,
-                        self.new,
-                        self.lines,
-                        self.replies
-                    )?,
-                    catalog::Stale
-                );
-                tx.execute("UPDATE opening_addition SET published=1,reclaim=?2,expires=0 WHERE generation=?1",(self.new,self.old))?;
-                daily_store::opening_catalog_changed(&tx)?;
-                let saved = SavedOpening {
-                    id: self.root.clone(),
-                    repertoire: catalog::RepertoireScope {
-                        id: rep.clone(),
-                        color: color.clone(),
-                    },
-                };
-                record(&tx, self.input.identity.as_ref(), &saved)?;
-                Step::Done(saved)
-            }
+            Step::Finish => Step::Done(self.finish_in(&tx)?),
             Step::Done(_) => unreachable!(),
         };
         catalog::check_opening_write_budget(&tx, before)?;
         tx.commit()?;
         Ok(next)
+    }
+    fn finish_in(&self, tx: &rusqlite::Transaction<'_>) -> Result<SavedOpening> {
+        let rep = &self.rep;
+        let color = &self.input.plan.color;
+        ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM opening_addition WHERE generation=?1 AND published=0 AND expires>unixepoch())",[self.new],|r|r.get::<_,bool>(0))?,catalog::Stale);
+        let withheld = study_disclosure::withheld_opening_positions(&tx)?;
+        check_positions(&self.input.positions, &withheld)?;
+        if let Some(dataset) = &self.input.dataset {
+            ensure!(db::dataset(&tx)? == *dataset, Rejected::OtherDataset);
+        }
+        let dest = destination_for(
+            &tx,
+            &self.input.plan,
+            self.input.destination.as_ref(),
+            self.input.source.as_deref(),
+        )?;
+        ensure!(
+            catalog::opening_destination(&tx, &self.input.plan, dest.as_deref())?
+                == (self.root.clone(), rep.clone()),
+            catalog::Stale
+        );
+        tx.execute("INSERT OR IGNORE INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,?2,?3)",(rep,color,&self.input.plan.name))?;
+        ensure!(
+            opening_catalog::publish(
+                &tx,
+                rep,
+                color,
+                self.old,
+                self.new,
+                self.lines,
+                self.replies
+            )?,
+            catalog::Stale
+        );
+        tx.execute(
+            "UPDATE opening_addition SET published=1,reclaim=?2,expires=0 WHERE generation=?1",
+            (self.new, self.old),
+        )?;
+        daily_store::opening_catalog_changed(&tx)?;
+        let saved = SavedOpening {
+            id: self.root.clone(),
+            repertoire: catalog::RepertoireScope {
+                id: rep.clone(),
+                color: color.clone(),
+            },
+        };
+        record(&tx, self.input.identity.as_ref(), &saved)?;
+
+        Ok(saved)
+    }
+}
+
+/// A caller with its own command identity must record its receipt and
+/// publish this generation in the same writer transaction.
+pub(crate) struct SharedAddition(Arc<Batch>);
+
+impl SharedAddition {
+    pub(crate) fn publish(self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        self.0.finish_in(tx)?;
+        Ok(())
+    }
+}
+
+impl Publisher {
+    pub(crate) async fn stage_shared(
+        &self,
+        dataset: String,
+        repertoire: String,
+        mut plans: Vec<OpeningPlan>,
+        mut positions: Vec<String>,
+        replacement: Option<opening_replacement::Replacement>,
+        deadline: Instant,
+    ) -> Result<SharedAddition> {
+        ensure!(!plans.is_empty(), catalog::Stale);
+        positions.sort_unstable();
+        let mut archived = Vec::new();
+        let mut retired = Vec::new();
+        let mut expected = None;
+        if let Some(change) = replacement {
+            expected = Some(change.line_revision);
+            archived = change.archived;
+            retired = change.retired;
+            archived.sort_unstable();
+            retired.sort_unstable();
+            plans.extend(change.rewritten);
+        }
+        let input = OpeningSave {
+            plan: plans.remove(0),
+            variations: plans,
+            positions,
+            dataset: Some(dataset),
+            identity: None,
+            destination: Some(OpeningDestination::Existing {
+                repertoire_id: repertoire,
+            }),
+            source: None,
+        };
+        let batch = self
+            .0
+            .foreground_until(deadline, move |db| Batch::begin(db, input))
+            .await?;
+        let mut batch = batch.map_err(|_| catalog::Stale)?;
+        ensure!(
+            expected.is_none_or(|revision| revision == batch.lines),
+            catalog::Stale
+        );
+        batch.archived = archived;
+        batch.retired = retired;
+        let batch = Arc::new(batch);
+        let mut step = Step::Lines(String::new());
+        while !matches!(step, Step::Finish) {
+            let work = batch.clone();
+            step = self
+                .0
+                .foreground_until(deadline, move |db| work.advance(db, step))
+                .await?;
+        }
+        Ok(SharedAddition(batch))
     }
 }
 
@@ -406,6 +501,16 @@ pub(crate) fn reclaim_addition(db: &mut Connection, generation: i64) -> Result<b
         [generation],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,bool>(3)?))
     ).optional()? else{return Ok(false)};
     let before = tx.total_changes();
+    if let Some(card)=tx.query_row("SELECT card FROM opening_addition_retirement WHERE generation=?1 ORDER BY card LIMIT 1",[generation],|r|r.get::<_,String>(0)).optional()?{
+        if published && !opening_catalog::has_published_reply(&tx,&card)?{
+            queue_store::reclaim_opening_projection(&tx,&card)?;
+            db::withdraw_opening_miss(&tx,&card)?;
+        }
+        tx.execute("DELETE FROM opening_addition_retirement WHERE generation=?1 AND card=?2",(generation,card))?;
+        catalog::check_opening_write_budget(&tx,before)?;
+        tx.commit()?;
+        return Ok(true);
+    }
     let cards = {
         let mut q = tx.prepare_cached(
             "SELECT card FROM opening_addition_reply WHERE generation=?1 ORDER BY card LIMIT 12",

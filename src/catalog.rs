@@ -956,8 +956,9 @@ fn visit_bounded_routes(
     } else {
         "0"
     };
+    let mut bytes_left = 4 * 1024 * 1024usize;
     let mut query = db.prepare(&format!(
-        "SELECT CASE WHEN octet_length(o.canonical_route)<=16384
+        "SELECT CASE WHEN octet_length(o.canonical_route)<={bytes_left}
                     THEN o.canonical_route END,{start_at},m.line
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
@@ -966,7 +967,6 @@ fn visit_bounded_routes(
     ))?;
     let mut rows = query.query((repertoire, color, MAX_PUBLISHED_ROUTE_SCAN + 1))?;
     let mut moves_left = 100_000usize;
-    let mut bytes_left = 4 * 1024 * 1024usize;
     for line in 0..=MAX_PUBLISHED_ROUTE_SCAN {
         let Some(row) = rows.next()? else {
             return Ok(true);
@@ -1676,6 +1676,18 @@ pub(crate) fn prepare_opening_write<'a>(
     cards: &'a [OpeningCard],
     finish_line: bool,
 ) -> Result<OpeningWrite<'a>> {
+    prepare_replacing_write(db,plan,inherited_book,budget,cards,finish_line,&[])
+}
+
+pub(crate) fn prepare_replacing_write<'a>(
+    db: &Connection,
+    plan: &'a OpeningPlan,
+    inherited_book: Option<&str>,
+    budget: Option<usize>,
+    cards: &'a [OpeningCard],
+    finish_line: bool,
+    retired: &[String],
+) -> Result<OpeningWrite<'a>> {
     let (id, repertoire) = opening_destination(db, plan, inherited_book)?;
     let new_choice = inherited_book.is_none()
         && !db.query_row(
@@ -1702,6 +1714,8 @@ pub(crate) fn prepare_opening_write<'a>(
                 replies: None,
             }.into());
         }
+        // Ignore only an explicitly confirmed retirement in this publication.
+        let prior = prior.filter(|(id,_,_)|retired.binary_search(id).is_err());
         if let Some((saved_id, _, answers)) = prior {
             if saved_id != card_id {
                 return Err(OpeningConflict {

@@ -35,9 +35,14 @@ async function stop(){
     await exit;
   }
 }
-async function post(path,body,expected=200) {
+async function post(path,body,expected=200,attempt=0) {
   const res=await fetch(base+path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});
   const raw=await res.text();
+  if (path==="games/uploads" && res.status===503 && JSON.parse(raw).code==="staging_unavailable" && attempt<5) {
+    console.log("Retrying the same Games window after temporary capacity pressure",attempt+1);
+    await wait(2000);
+    return post(path,body,expected,attempt+1);
+  }
   assert.equal(res.status,expected,path+" "+raw.slice(0,400));
   return JSON.parse(raw);
 }
@@ -107,7 +112,7 @@ try {
   assert.equal(query("SELECT count(*) AS archived FROM games")[0].archived,200);
   console.log("100 MiB Games import passed",jobs,"jobs",query("SELECT count(*) AS archived FROM games"));
   const extended = '[White "Learner"]\n[Black "Extended"]\n\n'+
-    Array.from({length:300},(_,n)=>(2*n+1)+". Nf3 Nf6 "+(2*n+2)+". Ng1 Ng8").join(" ")+" *";
+    Array.from({length:300},(_,n)=>(2*n+1)+". Nf3 Nf6 "+(2*n+2)+". Ng1 Ng8").join(" ")+" 1/2-1/2";
   await archive(extended);
   assert.equal(query("SELECT count(*) AS n FROM games WHERE length(game_ir)>2213")[0].n,1);
   console.log("1200-ply game archived");

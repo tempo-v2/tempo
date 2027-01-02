@@ -63,3 +63,19 @@ browser reader tests use dense records as well as long comments. The native
 acceptance fixture uses annotated games so archive counts can be checked
 without scheduling a million analysis jobs. Neither test qualifies a phone
 or a live migration.
+
+## Confirmed edits
+
+Shared variant continuations and large Gaps replacements use the same hidden
+catalog generation as Add line. The signed replacement supplies the exact
+archived lines and retired cards. Only that confirmed set can be omitted.
+The final transaction rechecks the originating draft, revision and disclosure,
+then publishes with the originating operation's receipt. Recovery rechecks
+that a retired card is still unpublished before clearing its projection.
+
+Local variants stage the next epoch under a unique writer token. Readers
+use the published epoch for lines, removals and indexed position references.
+A superseding save invalidates the old token and reclaims unpublished work in
+groups of 32 before staging its own delta. Line indexing and removal use up
+to 96 addresses per writer turn. The final epoch and revision advance in
+the receipt transaction. No variant operation issues a Study attempt.
