@@ -1,5 +1,6 @@
 pub(crate) mod interactive;
 mod missed_only;
+mod pgn_schema;
 pub(crate) mod random_index;
 mod trend_history;
 mod trend_upgrade;
@@ -68,7 +69,9 @@ const EXCHANGE_SCHEMA: i32 = 123;
 const MOTIF_SCHEMA: i32 = 124;
 const PRACTICE_SCHEMA: i32 = 125;
 const RANDOM_SCHEMA: i32 = 126;
-pub(crate) const SCHEMA: i32 = 127;
+const LABEL_SCHEMA: i32 = 127;
+pub(crate) const SCHEMA: i32 = 128;
+const OPENING_ADDITION: &str = include_str!("opening_addition.sql");
 // Only the stopped migration interprets the predecessor launcher encoding.
 // New issuance persists purpose independently of request and address.
 pub(crate) const PAIR_PURPOSE: &str = "
@@ -561,6 +564,7 @@ impl Database {
             check_contrast_layout(&db)?;
             check_capture_grant(&db)?;
             check_daily_encounter(&db)?;
+            db.prepare("SELECT generation,expires,published FROM main.opening_addition")?;
             trend_upgrade::check(&db)?;
             check_review_layout(&db)?;
             check_defaults_layout(&db)?;
@@ -1430,8 +1434,9 @@ impl Database {
         if version >= RANDOM_SCHEMA { crate::db::random_index::install(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
-            if version >= SCHEMA {
+            if version >= LABEL_SCHEMA {
                 install_schema_127(&db)?;
+                if version >= SCHEMA { pgn_schema::install(&db)?; }
             }
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
         }
@@ -1546,14 +1551,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | RANDOM_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | RANDOM_SCHEMA | LABEL_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | RANDOM_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | RANDOM_SCHEMA | LABEL_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -4755,5 +4760,24 @@ fn random_layout_does_not_require_draw_readiness() -> Result<()> {
     db.execute_batch("DROP TRIGGER random_close_gap")?;
     drop(db);
     assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn upgrade_127_adds_recoverable_opening_publication() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let path=dir.path().join("prior.db");
+    let prior=Database::create(&path,LABEL_SCHEMA)?;
+    let original=dataset(&prior)?;
+    prior.execute("INSERT INTO games VALUES(1,'example','a','b','white',zeroblob(8),NULL,NULL,'sample','*')",[])?;
+    drop(prior);
+    Database::migrate_games(&path)?;
+    let db=Database::init(&path)?;
+    assert_eq!(dataset(&db)?,original);
+    assert_eq!(db.query_row("SELECT length(game_ir) FROM games WHERE id='example' AND ordinal=1",[],|r|r.get::<_,i64>(0))?,8);
+    db.execute("UPDATE games SET game_ir=zeroblob(3000) WHERE ordinal=1",[])?;
+    assert_eq!(Database::version(&db)?,SCHEMA);
+    assert!(interactive::opening_authoring::next_addition(&db)?.is_none());
+    assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
     Ok(())
 }

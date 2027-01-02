@@ -112,10 +112,6 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
         return Ok(Located::Unavailable);
     };
     let route: chess::Route = serde_json::from_str(&route)?;
-    ensure!(
-        route.moves.len() <= chess::MAX_PLIES,
-        "Invalid saved line length"
-    );
     let mut board = chess::position(&route.fen)?;
     for (ply, movement) in route.moves.iter().enumerate() {
         let movement = chess::parse_move(&board, movement)?;

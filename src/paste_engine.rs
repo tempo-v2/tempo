@@ -23,7 +23,7 @@ impl Input {
 }
 
 fn position(input: &Input) -> Option<Chess> {
-    if input.moves.len() >= chess::MAX_PLIES || input.budget().is_none() {
+    if input.budget().is_none() {
         return None;
     }
     let mut board = chess::strict_position(&input.fen).ok()?;

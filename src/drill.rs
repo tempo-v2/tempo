@@ -470,10 +470,6 @@ impl Session {
         self.offer(read)
     }
     fn advance(&mut self, uci: &str) -> Result<()> {
-        ensure!(
-            self.prefix.len() < chess::MAX_PLIES,
-            "Drill route exceeds move limit"
-        );
         let m = chess::parse_move(&self.board, uci)?;
         self.board.play_unchecked(m);
         self.prefix.push(uci.to_owned());

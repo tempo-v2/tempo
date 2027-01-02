@@ -1,7 +1,8 @@
+import { PgnPicker } from "./pgn_picker.jsx";
 import { validateFen } from "chess.js";
 import { PuzzleStart, StartBoard, gameStarts } from "./puzzle_start.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { disposableAttempt, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { disposableAttempt, AUTHORING_ATTEMPT_MS, commandAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
   dispatchTacticCapture, editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
@@ -11,7 +12,6 @@ const rejectedDraft = new Set([
   "capture_invalid", "capture_lookup_failed", "capture_setup_mismatch",
   "capture_inconclusive", "capture_retired", "capture_identity_conflict", "pgn_payload_too_large",
 ]);
-const maxPgnBytes = 1024 * 1024;
 const importFormats = {
   generic_pgn: "Generic PGN",
   chess_com_puzzle: "Chess.com puzzle",
@@ -24,7 +24,6 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
   const lastNotifiedRequest = useRef(null);
   const editor = useRef(null);
   const optionsPanel = useRef(null);
-  const fileRead = useRef(null);
   const preview = useRef(null);
   const sending = useRef(false);
   const retainedDraft = useRef(null);
@@ -42,7 +41,6 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
   const [previewRetry, setPreviewRetry] = useState(0);
   const [pending, setPending] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [reading, setReading] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(null);
   const [verification, setVerification] = useState(null);
@@ -53,16 +51,15 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
   const detectedFormat = detection?.options?.format ?? null;
   const format = formatChoice ?? detectedFormat;
   const hasPgn = !isId && Boolean(input.trim());
-  const tooLarge = React.useMemo(() => hasPgn && new Blob([input]).size > maxPgnBytes, [hasPgn, input]);
   const starts = detection?.options?.starts ?? [];
   const canSetup = starts.some((start) => start.setup);
   const setup = setupChoice ?? detection?.options?.inferred_setup;
   const solverStart = starts.find((start) => start.setup === setup);
   const gameMoves = React.useMemo(() => {
-    if (detectedFormat !== "generic_pgn" || !solverStart || !hasPgn || tooLarge || pending || original || format !== "generic_pgn") return null;
+    if (detectedFormat !== "generic_pgn" || !solverStart || !hasPgn || pending || original || format !== "generic_pgn") return null;
     try { return gameStarts(input); } catch { return null; }
-  }, [detectedFormat, solverStart, hasPgn, tooLarge, pending, original, input, format]);
-  const choosing = Boolean(gameMoves && !reading && (startMode === "choose" ||
+  }, [detectedFormat, solverStart, hasPgn, pending, original, input, format]);
+  const choosing = Boolean(gameMoves && (startMode === "choose" ||
     (startMode === "auto" && gameMoves.length > 2 && !retainedDraft.current)));
   const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
@@ -75,8 +72,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
   }, [withheld]);
 
   useLayoutEffect(() => {
-    if (!settingsLocked && !reading) editor.current?.focus({ preventScroll: true });
-  }, [focus, settingsLocked, reading]);
+    if (!settingsLocked) editor.current?.focus({ preventScroll: true });
+  }, [focus, settingsLocked]);
 
   useEffect(() => visibleRead(async signal => {
     setLoadError("");
@@ -110,7 +107,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
   }), [loadRetry, solverDraft]);
 
   useEffect(() => {
-    if (withheld || settingsLocked || !hasPgn || tooLarge || detection) return;
+    if (withheld || settingsLocked || !hasPgn || detection) return;
     const controller = new AbortController();
     preview.current = controller;
     const timer = setTimeout(async () => {
@@ -137,44 +134,17 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
       controller.abort();
       if (preview.current === controller) preview.current = null;
     };
-  }, [input, url, hasPgn, tooLarge, settingsLocked, previewRetry, withheld, detection]);
+  }, [input, url, hasPgn, settingsLocked, previewRetry, withheld, detection]);
 
-  useEffect(() => () => fileRead.current?.abort(), []);
 
   function changeInput(value) {
     setStartMode(solverDraft ? "keep" : "auto");
     setOriginal(null);
-    fileRead.current?.abort();
-    setReading(false);
     setInput(value);
     setSetupChoice(solverDraft ? false : null);
     setVerification(null);
     setError("");
     setSaved(null);
-  }
-
-  async function upload(event) {
-    if (!event.target.files?.length) return;
-    fileRead.current?.abort();
-    const current = new AbortController();
-    fileRead.current = current;
-    setStartMode("auto"); setOriginal(null);
-    setReading(true);
-    setVerification(null);
-    setError("");
-    setSaved(null);
-    const read = fileText(event, (value) => {
-      setInput(value);
-      setSetupChoice(null);
-    }, setError, current.signal, 1);
-    event.target.value = "";
-    try { await read; }
-    finally {
-      if (!current.signal.aborted) {
-        fileRead.current = null;
-        setReading(false);
-      }
-    }
   }
 
   function draftInput() {
@@ -210,7 +180,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
 
   async function save(event) {
     event.preventDefault();
-    if (choosing || sending.current || needsPreview || reading || !dataset || !input.trim()) return;
+    if (choosing || sending.current || needsPreview || !dataset || !input.trim()) return;
     sending.current = true;
     setBusy(true);
     setVerification(null);
@@ -229,11 +199,6 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
       const receiptPath = `tactics/capture-receipts/${encodeURIComponent(command.request)}?dataset=${encodeURIComponent(command.dataset)}`;
       let result = pending ? await readView(receiptPath) : null;
       if (result === null) {
-        if (command.input.pgn !== undefined && new Blob([command.input.pgn]).size > maxPgnBytes) {
-          const oversized = new Error("Choose a PGN up to 1 MiB.");
-          oversized.code = "pgn_payload_too_large";
-          throw oversized;
-        }
         result = await dispatchTacticCapture(command, () => commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS)).catch(async (failure) => {
           if (failure.code !== "pgn_payload_too_large") throw failure;
           const receipt = await readView(receiptPath);
@@ -307,12 +272,13 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
     </div>
     <form onSubmit={save}>
       <fieldset className="puzzle-import-fields" disabled={settingsLocked || Boolean(solverDraft && !dataset)}>
+        <PgnPicker label="Upload puzzle PGN" scope={dataset} disabled={settingsLocked} onChoose={changeInput}>
         <label htmlFor="capture-paste">Puzzle PGN or Lichess puzzle ID</label>
         <textarea id="capture-paste" ref={editor} required rows={5} value={input} spellCheck={false}
           onChange={(event) => changeInput(event.target.value)} />
-        <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
+        </PgnPicker>
         <label>Puzzle name (optional)<input type="text" value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
-        {hasPgn && !pending && !reading && (choosing ?
+        {hasPgn && !pending && (choosing ?
           <PuzzleStart moves={gameMoves} cancel={() => setStartMode("keep")} apply={(pgn, firstMove) => {
             changeInput(pgn);
             setOriginal({ input, formatChoice, setupChoice, firstMove });
@@ -352,13 +318,12 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
             </>}
           </div>
         </details>
-        {tooLarge && !pending && <p role="alert">Choose a PGN up to 1 MiB.</p>}
-        {hasPgn && !tooLarge && !pending && !detection && <p role="status">Reading puzzle start…</p>}
+        {hasPgn && !pending && !detection && <p role="status">Reading puzzle start…</p>}
         {hasPgn && !pending && detection?.failure && <div>
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
         </div>}
-        {!choosing && !pending && !reading && solverStart && <>
+        {!choosing && !pending && solverStart && <>
           <StartBoard start={solverStart} />
           <p className="puzzle-start-summary" role="status">
             <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
@@ -382,7 +347,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
         }}>Use proposed start</button>
       </div>}
       <div className="controls">
-        {!choosing && <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
+        {!choosing && <button className="primary" disabled={busy || needsPreview || !dataset || !input.trim()}>
           {busy ? "Verifying puzzle…" : pending ? "Retry save" : "Save puzzle"}
         </button>}
         {saved && onViewSaved && <><button type="button" disabled={busy} onClick={() => onViewSaved(saved, "captured")}>Practise captured puzzles</button>

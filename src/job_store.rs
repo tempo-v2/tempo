@@ -55,7 +55,7 @@ struct InvalidManualPgn;
 
 impl std::fmt::Display for InvalidManualPgn {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("enter PGN up to 64 MiB")
+        formatter.write_str("enter games PGN")
     }
 }
 
@@ -63,7 +63,6 @@ impl std::error::Error for InvalidManualPgn {}
 
 pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
     const VALIDATION_INTERVAL: usize = 16 * 1024;
-    ensure!(pgn.len() <= game_payload_store::MAX_PGN, InvalidManualPgn);
     let mut next_check = 0;
     for (offset, character) in pgn.char_indices() {
         if offset >= next_check {
@@ -159,7 +158,7 @@ impl UploadIdentity {
         if let Err(error) = validate_manual_pgn(pgn, stopped) {
             if error.is::<InvalidManualPgn>() {
                 return Err(InvalidUploadPayload {
-                    dataset, request, message: "Enter games PGN up to 64 MiB.",
+                    dataset, request, message: "Enter games PGN.",
                 }.into());
             }
             return Err(error);

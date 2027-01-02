@@ -101,7 +101,7 @@ test("ordinary annotations and nested alternatives survive conditional note tran
   assert.deepEqual(readMistakes(pgn), []);
 });
 
-test("the merged PGN has the same 128-address limit on output and input", () => {
+test("the merged PGN round trips more than 128 addresses", () => {
   const fen = "R6R/3Q2Q1/1Q4Q1/4Q3/2Q4Q/Q4Q2/pp1Q4/kBNNB1K1 w - - 0 1";
   const board = new Chess(fen);
   const source = '[SetUp "1"]\n[FEN "' + fen + '"]\n\n1. Rab8 *';
@@ -110,9 +110,9 @@ test("the merged PGN has the same 128-address limit on output and input", () => 
   const imported = readMistakes(first);
   assert.deepEqual(imported, notes.slice(0, 128));
   assert.deepEqual(readMistakes(first + "\n\n" + first), imported);
-  assert.throws(() => annotateMistakes(first, [...imported, notes[128]]), /128/);
+  assert.deepEqual(readMistakes(annotateMistakes(first, [...imported, notes[128]])), notes);
   const extra = annotateMistakes(source, [notes[128]]);
-  assert.throws(() => readMistakes(first + "\n\n" + extra), /128/);
+  assert.deepEqual(readMistakes(first + "\n\n" + extra), notes);
 
   const positions = [];
   const games = [];
@@ -124,10 +124,10 @@ test("the merged PGN has the same 128-address limit on output and input", () => 
   }
   const spread = annotateMistakes(games.join("\n\n"), positions.slice(0, 128));
   assert.deepEqual(readMistakes(spread), positions.slice(0, 128));
-  assert.throws(() => annotateMistakes(spread, positions.slice(0, 129)), /128/);
+  assert.deepEqual(readMistakes(annotateMistakes(spread, positions.slice(0, 129))), positions.slice(0, 129));
 });
 
-test("encoder output stays within the input limits for shapes, notes and PGN bytes", () => {
+test("large PGNs preserve validated note text and shapes", () => {
   const shapes = Array.from({ length: 32 }, (_, index) => ["a1", index % 2 ? "h8" : null]);
   const note = row(start, "a2a3", "%".repeat(4096), shapes);
   const pgn = annotateMistakes("1.e4 *", [note]);
@@ -135,7 +135,7 @@ test("encoder output stays within the input limits for shapes, notes and PGN byt
   assert.throws(() => annotateMistakes("1.e4 *", [row(start, "a2a3", "Text", [...shapes, ["h8", null]])]));
   const padding = " ".repeat(2 * 1024 * 1024 - pgn.length);
   assert.deepEqual(readMistakes(annotateMistakes(padding + "1.e4 *", [note])), [note]);
-  assert.throws(() => annotateMistakes(padding + " 1.e4 *", [note]), /2 MiB/);
+  assert.deepEqual(readMistakes(annotateMistakes(padding + " 1.e4 *", [note])), [note]);
 });
 
 test("PGN preserves all note text including Unicode boundary whitespace", () => {

@@ -98,7 +98,7 @@ pub(crate) fn repertoire_line_route(
         .query_row(
             "SELECT CASE WHEN octet_length(route)<=?4 THEN route END
              FROM authored_openings WHERE repertoire_id=?1 AND color=?2 AND id=?3",
-            (repertoire, color, id, MAX_PUBLISHED_ROUTE_BYTES),
+            (repertoire, color, id, OPENING_PAGE_BYTES),
             |row| row.get(0),
         )
         .optional()?;
@@ -107,6 +107,9 @@ pub(crate) fn repertoire_line_route(
         .transpose()
 }
 
+// Share the former page allocation across the addressed routes. A long
+// line may consume more of the page without making its siblings unreadable.
+const OPENING_PAGE_BYTES: usize = 100 * MAX_PUBLISHED_ROUTE_BYTES;
 fn opening_page(
     db: &Connection,
     after: &str,
@@ -119,7 +122,7 @@ fn opening_page(
     };
     let mut q = db.prepare_cached(&format!(
         "SELECT o.id,o.repertoire_id,r.example_line,o.name,o.color,
-                CASE WHEN octet_length(o.route)<={MAX_PUBLISHED_ROUTE_BYTES} THEN o.route END,o.start_at,
+                CASE WHEN octet_length(o.route)<={OPENING_PAGE_BYTES} THEN o.route END,o.start_at,
                 coalesce((SELECT revision FROM opening_line_revision WHERE repertoire=o.repertoire_id),0),(SELECT dataset FROM metadata)
          FROM authored_openings o CROSS JOIN repertoire_choices r
          ON r.repertoire_id=o.repertoire_id AND r.color=o.color
@@ -142,6 +145,7 @@ fn opening_page(
             r.get(8)?,
         ))
     })?;
+    let mut remaining = OPENING_PAGE_BYTES;
     rows.map(|r| {
         let (
             id,
@@ -154,6 +158,8 @@ fn opening_page(
             revision,
             dataset,
         ) = r?;
+        let route = route.ok_or(RouteUnavailable)?;
+        remaining = remaining.checked_sub(route.len()).ok_or(RouteUnavailable)?;
         Ok(Opening {
             dataset,
             revision,
@@ -162,7 +168,7 @@ fn opening_page(
             repertoire_example,
             name,
             color,
-            route: serde_json::from_str(&route.ok_or(RouteUnavailable)?)?,
+            route: serde_json::from_str(&route)?,
             start_at,
         })
     })
@@ -950,8 +956,9 @@ fn visit_bounded_routes(
     } else {
         "0"
     };
+    let mut bytes_left = 4 * 1024 * 1024usize;
     let mut query = db.prepare(&format!(
-        "SELECT CASE WHEN octet_length(o.canonical_route)<=16384
+        "SELECT CASE WHEN octet_length(o.canonical_route)<={bytes_left}
                     THEN o.canonical_route END,{start_at},m.line
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
@@ -960,7 +967,6 @@ fn visit_bounded_routes(
     ))?;
     let mut rows = query.query((repertoire, color, MAX_PUBLISHED_ROUTE_SCAN + 1))?;
     let mut moves_left = 100_000usize;
-    let mut bytes_left = 4 * 1024 * 1024usize;
     for line in 0..=MAX_PUBLISHED_ROUTE_SCAN {
         let Some(row) = rows.next()? else {
             return Ok(true);
@@ -1153,6 +1159,10 @@ pub struct OpeningConflict {
 
 #[derive(Debug, Serialize)]
 pub struct ConflictingReplies {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) branch: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) other_branch: Option<usize>,
     saved: String,
     proposed: String,
 }
@@ -1226,7 +1236,21 @@ pub(crate) struct OpeningCard {
     pub(crate) version: String,
     pub(crate) fen: String,
     pub(crate) answers: String,
-    pub(crate) context: String,
+    context: std::sync::Arc<Route>,
+    prefix_len: usize,
+}
+
+impl OpeningCard {
+    // Keep one canonical move list per line. Only materialize the prefix
+    // when a caller actually needs it, never every prefix at preparation.
+    pub(crate) fn context_json(&self) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct Prefix<'a> { fen: &'a str, moves: &'a [String] }
+        Ok(serde_json::to_string(&Prefix {
+            fen: &self.context.fen,
+            moves: &self.context.moves[..self.prefix_len],
+        })?)
+    }
 }
 
 fn reply_san(fen: &str, answers: &str) -> Option<String> {
@@ -1236,8 +1260,21 @@ fn reply_san(fen: &str, answers: &str) -> Option<String> {
     Some(pgn_reader::SanPlus::from_move(board, movement).to_string())
 }
 
+pub(crate) fn imported_conflict(card: &OpeningCard, answers: &str, branch: usize, other: usize) -> OpeningConflict {
+    let mut replies = conflicting_replies(card, answers);
+    if let Some(pair) = &mut replies {
+        pair.branch = Some(branch);
+        pair.other_branch = Some(other);
+    }
+    OpeningConflict {
+        message: format!("Branches {} and {} propose different replies at move {}. Choose a branch to keep.", other+1, branch+1, card.ply),
+        replies,
+    }
+}
+
 fn conflicting_replies(card: &OpeningCard, saved: &str) -> Option<ConflictingReplies> {
     Some(ConflictingReplies {
+        branch: None, other_branch: None,
         saved: reply_san(&card.fen, saved)?,
         proposed: reply_san(&card.fen, &card.answers)?,
     })
@@ -1249,7 +1286,7 @@ fn canonical_opening_route(
     mut visit: impl FnMut(&Chess, usize, &Route, &str) -> Result<()>,
 ) -> Result<Route> {
     ensure!(
-        start_at < input.moves.len() && input.moves.len() <= chess::MAX_PLIES,
+        start_at < input.moves.len(),
         "enter a continuation"
     );
     let mut board = chess::position(&input.fen)?;
@@ -1335,14 +1372,8 @@ fn prepare_opening_with_trace(
         trace,
         |board, prefix, movement, position, version| {
             ensure!(!stopped(), "Opening preparation expired");
-            cards.push(OpeningCard {
-                ply: board.fullmoves(),
-                position,
-                version,
-                fen: chess::fen(board),
-                answers: serde_json::to_string(&[movement])?,
-                context: serde_json::to_string(prefix)?,
-            });
+            cards.push((board.fullmoves(), position, version, chess::fen(board),
+                serde_json::to_string(&[movement])?, prefix.moves.len()));
             Ok(())
         },
     )?;
@@ -1353,7 +1384,12 @@ fn prepare_opening_with_trace(
     let edges = crate::opening_edges::prepare(&route, stopped)?;
     let moves = serde_json::to_string(&route.moves)?;
     let fen = route.fen.clone();
-    let route = serde_json::to_string(&route)?;
+    let encoded = serde_json::to_string(&route)?;
+    let shared = std::sync::Arc::new(route);
+    let cards = cards.into_iter().map(|(ply, position, version, fen, answers, prefix_len)| OpeningCard {
+        ply, position, version, fen, answers, prefix_len, context: shared.clone(),
+    }).collect();
+    let route = encoded;
     Ok(OpeningPlan {
         edges,
         name,
@@ -1417,13 +1453,19 @@ pub(super) fn index_predecessor_prefix(
     );
     let end = card.min(indexed + ONLINE_WRITE_LIMIT - 1);
     let (line, _) = opening_destination(db, plan, Some(repertoire))?;
-    membership(db, &line, repertoire, &plan.cards[indexed..end])?;
+    membership(db, &line, repertoire, &plan.cards[indexed..end], true)?;
     Ok(end)
 }
 
-fn membership(db: &Connection, line: &str, repertoire: &str, cards: &[OpeningCard]) -> Result<()> {
-    let mut insert =
-        db.prepare_cached("INSERT OR IGNORE INTO opening_reply_line(card,line) VALUES(?1,?2)")?;
+fn membership(db: &Connection, line: &str, repertoire: &str, cards: &[OpeningCard], checkpoint: bool) -> Result<()> {
+    // A durable partial line owns each reference, even when another
+    // unpublished generation inserted the same immutable pair first.
+    let mut insert = db.prepare_cached(if checkpoint {
+        "INSERT INTO opening_reply_line(card,line) VALUES(?1,?2)
+         ON CONFLICT(card,line) DO UPDATE SET provisional=0 WHERE provisional=1"
+    } else {
+        "INSERT OR IGNORE INTO opening_reply_line(card,line) VALUES(?1,?2)"
+    })?;
     for card in cards {
         insert.execute((card.id(repertoire), line))?;
     }
@@ -1606,13 +1648,13 @@ impl OpeningWrite<'_> {
             false,
         )?;
         if matches!(reply.publication, ReplyPublication::Restored) {
-            restore_reply_metadata(db, &reply.id, &self.plan.name, &reply.payload.context)?;
+            restore_reply_metadata(db, &reply.id, &self.plan.name, &reply.payload.context_json()?)?;
         }
         Ok(())
     }
 
     pub(crate) fn finish(self, db: &Connection) -> Result<SavedOpening> {
-        membership(db, &self.id, &self.repertoire, self.cards)?;
+        membership(db, &self.id, &self.repertoire, self.cards, !self.finish_line)?;
         if self.finish_line {
             insert_line_payload(db, self.plan, &self.repertoire, &self.id, false)?;
         }
@@ -1633,6 +1675,18 @@ pub(crate) fn prepare_opening_write<'a>(
     budget: Option<usize>,
     cards: &'a [OpeningCard],
     finish_line: bool,
+) -> Result<OpeningWrite<'a>> {
+    prepare_replacing_write(db,plan,inherited_book,budget,cards,finish_line,&[])
+}
+
+pub(crate) fn prepare_replacing_write<'a>(
+    db: &Connection,
+    plan: &'a OpeningPlan,
+    inherited_book: Option<&str>,
+    budget: Option<usize>,
+    cards: &'a [OpeningCard],
+    finish_line: bool,
+    retired: &[String],
 ) -> Result<OpeningWrite<'a>> {
     let (id, repertoire) = opening_destination(db, plan, inherited_book)?;
     let new_choice = inherited_book.is_none()
@@ -1660,6 +1714,8 @@ pub(crate) fn prepare_opening_write<'a>(
                 replies: None,
             }.into());
         }
+        // Ignore only an explicitly confirmed retirement in this publication.
+        let prior = prior.filter(|(id,_,_)|retired.binary_search(id).is_err());
         if let Some((saved_id, _, answers)) = prior {
             if saved_id != card_id {
                 return Err(OpeningConflict {
@@ -1765,7 +1821,7 @@ pub(super) fn insert_reply_payload(
          VALUES (?1,'opening',?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(id) DO UPDATE SET opening_retired=0
          WHERE NOT excluded.opening_retired AND NOT EXISTS(SELECT 1 FROM current_opening_cards WHERE id=?1)",
-        params![id,name,color,card.fen,card.position,card.answers,repertoire,card.version,card.context,staging],
+        params![id,name,color,card.fen,card.position,card.answers,repertoire,card.version,card.context_json()?,staging],
     )?;
     Ok(())
 }

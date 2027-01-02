@@ -126,7 +126,7 @@ fn snapshot(
     ensure!(
         matches!(input.color.as_str(), "white" | "black")
             && input.fen.len() <= 256
-            && (1..=chess::MAX_PLIES).contains(&input.moves.len()),
+            && !input.moves.is_empty(),
         "Invalid game"
     );
     ensure!(db::dataset(db)? == input.dataset, "Tempo library changed");

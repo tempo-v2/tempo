@@ -665,13 +665,12 @@ for (const compact of [false, true]) for (const allowContinuation of [true, fals
 }
 
 for (const oversized of ["main", "variation"]) {
-  test(`anchored PGN rejects an oversized ${oversized} before replacing the displayed route or draft`, async t => {
+  test(`anchored PGN preserves a ${oversized} beyond 1024 plies`, async t => {
     const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";');
     const board = new Chess();
     board.move("e4");
     const anchor = { fen: new Chess().fen(), moves: ["e2e4"] };
     const draft = { moves: anchor.moves, variations: [["e2e4", "c7c5"]] };
-    const before = structuredClone(draft);
     const cycle = ["g8f6", "g1f3", "f6g8", "f3g1"];
     const fragment = Array.from({ length: 1024 }, (_, i) => cycle[i % cycle.length]);
     const short = { fen: board.fen(), moves: ["e7e5"] };
@@ -691,11 +690,11 @@ for (const oversized of ["main", "variation"]) {
     await screen.click("Paste PGN");
     await screen.paste("too long");
     await screen.click("Import PGN branches");
-    assert.equal(draft.moves, anchor.moves, "no branch is dispatched");
-    assert.deepEqual(draft, before);
-    assert.equal(screen.document.querySelector("textarea").value, "too long");
-    assert.match(screen.document.querySelector('[role="alert"]').textContent, /1024/);
-    assert.equal(screen.button("View imported branch 1"), undefined);
+    const imported = [draft.moves, ...draft.variations];
+    assert.deepEqual(imported[oversized === "main" ? 0 : 1], [...anchor.moves, ...fragment]);
+    assert.deepEqual(imported[oversized === "main" ? 1 : 0], ["e2e4", "e7e5"]);
+    assert.equal(screen.document.querySelector('[role="alert"]'), null);
+    assert.ok(screen.button("View imported branch 1"));
     await screen.paste("corrected");
     await screen.click("Import PGN branches");
     assert.deepEqual(attempts, ["too long", "corrected"]);
@@ -1346,4 +1345,99 @@ test("mounted reply preview retains its physical delivery after closing the edit
     assert.equal(requests.length, 2, "only the latest edit resumes");
     assert.match(screen.document.body.textContent, /Finish the current Study exercise/);
   } finally { gate.resolve(); }
+});
+
+test("a single-entry PGN picker waits for selection and reads the last game of a 100 MiB file", async t => {
+  const screen = await mount(t, 'export { PgnPicker } from "./src/pgn_picker.jsx"');
+  const chosen = [];
+  await screen.render("PgnPicker", { label: "Puzzle PGN", scope: "dataset", onChoose: text => chosen.push(text) });
+  const block = new Blob(["x".repeat(1024 * 1024)]);
+  const last = '[Event "Last"]\n\n1. d4 d5 *';
+  const file = new Blob(["1. e4 {", ...Array(100).fill(block), "} e5 *\n\n", last]);
+  const input = screen.document.querySelector('input[type=file]');
+  Object.defineProperty(input, "files", {value:[file]});
+  await act(async () => input.dispatchEvent(new screen.window.Event("change", { bubbles: true })));
+  const number = await screen.until(() => screen.document.querySelector('input[type=number]'), "game number");
+  assert.deepEqual(chosen, []);
+  await act(async () => {
+    number.value = "2";
+    number.dispatchEvent(new screen.window.Event("input", { bubbles: true }));
+  });
+  await screen.click("Use selected game");
+  await screen.until(() => chosen.length, "selection");
+  assert.deepEqual(chosen, [last]);
+});
+
+test("Library bulk draft keeps each starting position when selecting and removing a branch", async t => {
+  const { screen, dataset, sounds } = await libraryScreen(t);
+  const board = new Chess();
+  board.move("e4");
+  const routes = [{ fen, moves:["d2d4","d7d5"] }, { fen:board.fen(), moves:["c7c5"] }];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    const { pathname } = new URL(path, "https://tempo.test");
+    if (pathname === "/api/context") return reply({ dataset });
+    if (pathname === "/api/openings/pgn") {
+      if (!JSON.parse(options.body).collection) return Response.json({error:"Previous invalid line"}, {status:400});
+      return reply({ routes });
+    }
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis:"open", legacy_drafts_allowed:true });
+    return reply([]);
+  });
+  await screen.render("Library", { beginCreate:true, sounds, learnSide:"black" });
+  const control = screen.document.querySelector('.opening-import input[type="file"]');
+  Object.defineProperty(control, "files", { configurable:true, value:[new Blob(["invalid *"])] });
+  await act(async () => control.dispatchEvent(new screen.window.Event("change", { bubbles:true })));
+  await screen.click("Load position");
+  assert.match(screen.document.body.textContent, /Previous invalid line/);
+  const input = screen.document.querySelector('.opening-import input[type="file"]');
+  const file = new Blob(['1. d4 d5 *\n\n[SetUp "1"]\n[FEN "' + board.fen() + '"]\n\n1... c5 *']);
+  Object.defineProperty(input, "files", { value:[file] });
+  await act(async () => input.dispatchEvent(new screen.window.Event("change", { bubbles:true })));
+  await screen.click("Load all games and variations");
+  assert.doesNotMatch(screen.document.body.textContent, /Previous invalid line/);
+  await screen.click("View alternative 1");
+  assert.match(screen.document.body.textContent, /c5/);
+  await screen.click("Remove displayed branch from draft");
+  assert.match(screen.document.body.textContent, /d5/);
+  assert.ok(!screen.button("View alternative 1"));
+});
+
+test("Library cannot use a rejected draft's conflict choices on a new collection", async t => {
+  const { screen, dataset, sounds, draft } = await libraryScreen(t);
+  const entries = new Map();
+  t.mock.method(localStorage, "getItem", key => entries.get(key) ?? null);
+  t.mock.method(localStorage, "setItem", (key, value) => entries.set(key, value));
+  t.mock.method(localStorage, "removeItem", key => entries.delete(key));
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", { configurable:true, value:{ request: async (_, work) => work() } });
+  t.after(() => descriptor ? Object.defineProperty(navigator, "locks", descriptor) : delete navigator.locks);
+  let settlement;
+  const props = { sounds, fromGame:{...draft, source:"library", name:"Choices", variations:[["d2d4"]]},
+    onContinuationDraft() {}, onDiscardContinuation() {},
+    onContinuationSaveSettled: (line, result) => { settlement = {...line, ...result}; } };
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname } = new URL(path, "https://tempo.test");
+    if (pathname === "/api/context") return reply({dataset});
+    if (pathname === "/api/openings/pgn") return reply({routes:[
+      {fen, moves:["a2a3"]}, {fen,moves:["b2b3"]},
+    ]});
+    if (pathname === "/api/openings") return Response.json({
+      code:"opening_reply_conflict", error:"Choose a reply",
+      replies:{saved:"Nf3", proposed:"d4", branch:1, other_branch:0},
+    }, {status:409});
+    return reply([]);
+  });
+  await screen.render("Library", props);
+  await act(async () => screen.button("Save opening").closest("form")
+    .dispatchEvent(new screen.window.Event("submit", {bubbles:true, cancelable:true})));
+  assert.equal(settlement?.accepted, false, screen.document.body.textContent);
+  await screen.render("Library", {...props, continuationSettlement:settlement});
+  assert.ok(screen.button("Keep Nf3 and remove branch 2 from draft"));
+  assert.ok(screen.button("Keep d4 and remove branch 1 from draft"));
+  const input = screen.document.querySelector('.opening-import input[type="file"]');
+  Object.defineProperty(input, "files", {value:[new Blob(["1. a3 *\n1. b3 *"])]});
+  await act(async () => input.dispatchEvent(new screen.window.Event("change", {bubbles:true})));
+  await screen.click("Load all games and variations");
+  assert.ok(screen.button("View alternative 1"));
+  assert.ok(!screen.document.querySelector('[aria-label="Review reply conflict"]'));
 });

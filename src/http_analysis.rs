@@ -593,6 +593,9 @@ async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()
         let mut pending = Box::pin(post(path, incomplete()));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(pending.as_mut().poll(&mut context).is_pending(), "{path}");
+        // Optional previews must never occupy the durable opening save slot.
+        assert_eq!(post("openings", Body::from("{")).await?.status(),
+            StatusCode::BAD_REQUEST, "held {path} denied opening save admission");
         let busy = tokio::time::timeout(std::time::Duration::from_millis(100), post(path, Body::from("{"))).await??;
         if busy.status() != StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(busy.status(), StatusCode::BAD_REQUEST, "{path}");

@@ -75,7 +75,6 @@ struct PreviewStart {
     setup_san: Option<String>,
 }
 
-pub const MAX_PGN: usize = 1024 * 1024;
 pub const VERIFICATION_TIME: Duration = Duration::from_millis(1500);
 pub const DELIVERY_TIME: Duration = Duration::from_secs(2);
 const POLICY: &str = "authored-start-v1";
@@ -120,12 +119,6 @@ impl Write for DecisionOutput<'_> {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             self.next_check = self.bytes.len() + 4096;
-        }
-        if value.len() > MAX_PGN - self.bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Import provenance exceeds the 1 MiB publication limit.",
-            ));
         }
         self.bytes.extend_from_slice(value);
         Ok(value.len())
@@ -422,10 +415,6 @@ fn setup_from_main_line(main: &chess::Route) -> bool {
     main.moves.len().is_multiple_of(2)
 }
 
-pub fn ensure_pgn_size(pgn: &str) -> Result<()> {
-    ensure!(pgn.len() <= MAX_PGN, "PGN exceeds 1 MiB");
-    Ok(())
-}
 
 fn solver_mated(route: &chess::Route) -> Result<bool> {
     let solver = chess::position(&route.fen)?.turn();
@@ -510,7 +499,6 @@ pub(crate) fn parse_before(
     deadline: Option<std::time::Instant>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Parsed> {
-    ensure_pgn_size(&input.source.pgn)?;
     let puzzle = chess::parse_tactic_pgn_controlled(&input.source.pgn, deadline, cancelled)?;
     let detected = resolve(&puzzle.tags, input.source.puzzle_url.as_deref());
     let format = input.format.unwrap_or(if legacy {

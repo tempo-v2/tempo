@@ -7,7 +7,9 @@ use std::{
 };
 
 pub(crate) const CHUNK: usize = 256 * 1024;
-pub(crate) const MAX_PGN: usize = 64 * 1024 * 1024;
+// Aggregate manual staging reservation from game_payload_admission.
+// The browser delivers arbitrarily many windows under this reservation.
+const MANUAL_CAPACITY: usize = 200_278_016;
 pub(crate) const FILES: usize = 4;
 const RECLAIM_CHUNKS: usize = 4;
 
@@ -22,7 +24,7 @@ pub(crate) enum Kind {
 impl Kind {
     pub(crate) const fn limit(self) -> usize {
         match self {
-            Self::Pgn => MAX_PGN,
+            Self::Pgn => MANUAL_CAPACITY,
             Self::Provider | Self::Detector => 32 * 1024 * 1024,
             Self::Comparison => 256 * 1024,
         }

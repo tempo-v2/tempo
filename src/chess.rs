@@ -336,7 +336,6 @@ pub fn visit_route(
     route: &Route,
     mut visit: impl FnMut(usize, &Chess, Move) -> Result<()>,
 ) -> Result<()> {
-    ensure!(route.moves.len() <= MAX_PLIES, "invalid route length");
     let mut board = position(&route.fen)?;
     for (ply, input) in route.moves.iter().enumerate() {
         let movement = parse_move(&board, input)?;
@@ -355,7 +354,6 @@ pub(crate) fn route_crosses_positions(
     if positions.is_empty() {
         return Ok(false);
     }
-    ensure!(route.moves.len() <= MAX_PLIES, "invalid route length");
     let mut board = position(&route.fen)?;
     for movement in &route.moves {
         check()?;
@@ -370,7 +368,7 @@ pub(crate) fn route_crosses_positions(
 
 pub fn board_at(route: &Route, ply: usize) -> Result<Chess> {
     ensure!(
-        ply <= route.moves.len() && route.moves.len() <= MAX_PLIES,
+        ply <= route.moves.len(),
         "invalid route length"
     );
     let mut board = position(&route.fen)?;
@@ -384,7 +382,7 @@ pub fn board_at(route: &Route, ply: usize) -> Result<Chess> {
 /// Check an issued solver route and make its starting position explicit on the wire.
 pub fn validate_solver_route(mut route: Route) -> Result<Route> {
     ensure!(
-        (1..=MAX_PLIES).contains(&route.moves.len()),
+        !route.moves.is_empty(),
         "invalid solver route length"
     );
     let mut board = position(&route.fen)?;
@@ -511,12 +509,10 @@ struct Movetext {
     variations: Vec<Route>,
     terminal_outcome: Option<pgn_reader::Outcome>,
     moves_read: usize,
-    expanded_work: usize,
 }
 
 struct Parser {
     branches: bool,
-    max_expanded_work: Option<usize>,
 }
 
 fn record_pgn_tag(tags: &mut BTreeMap<String, String>, key: &[u8], value: RawTag<'_>) {
@@ -620,7 +616,6 @@ impl Visitor for Parser {
                 variations: vec![],
                 terminal_outcome: None,
                 moves_read: 0,
-                expanded_work: 0,
             }),
             Err(error) => ControlFlow::Break(Err(error)),
         }
@@ -628,9 +623,6 @@ impl Visitor for Parser {
 
     fn san(&mut self, text: &mut Movetext, san: SanPlus) -> ControlFlow<Self::Output> {
         text.moves_read += 1;
-        if text.current.moves.len() >= MAX_PLIES || text.moves_read > 20_000 {
-            return ControlFlow::Break(Err(anyhow::anyhow!("PGN move limit exceeded")));
-        }
         match san.san.to_move(&text.current.board) {
             Ok(m) => {
                 text.current.before = Some(text.current.board.clone());
@@ -652,11 +644,6 @@ impl Visitor for Parser {
         if !self.branches {
             return ControlFlow::Continue(pgn_reader::Skip(true));
         }
-        if text.stack.len() >= 32 {
-            return ControlFlow::Break(Err(anyhow::anyhow!(
-                "PGN variation nesting limit exceeded"
-            )));
-        }
         let Some(board) = text.current.before.clone() else {
             return ControlFlow::Break(Err(anyhow::anyhow!("variation has no preceding move")));
         };
@@ -677,14 +664,6 @@ impl Visitor for Parser {
     fn end_variation(&mut self, text: &mut Movetext) -> ControlFlow<Self::Output> {
         if let Some(parent) = text.stack.pop() {
             let branch = std::mem::replace(&mut text.current, parent);
-            // The authoring planner may store a route prefix for each response.
-            text.expanded_work += branch.moves.len().pow(2);
-            if self
-                .max_expanded_work
-                .is_some_and(|max| text.expanded_work > max)
-            {
-                return ControlFlow::Break(Err(ExpandedPgn.into()));
-            }
             text.variations.push(Route {
                 fen: text.fen.clone(),
                 moves: branch.moves,
@@ -705,11 +684,6 @@ impl Visitor for Parser {
     }
 
     fn end_game(&mut self, text: Movetext) -> Self::Output {
-        ensure!(
-            self.max_expanded_work
-                .is_none_or(|max| text.expanded_work + text.current.moves.len().pow(2) <= max),
-            ExpandedPgn
-        );
         ensure!(!text.current.moves.is_empty(), "PGN has no moves");
         ensure!(text.stack.is_empty(), "unclosed PGN variation");
         let finished = text
@@ -752,7 +726,6 @@ fn read_pgn_from(
     let mut reader = Reader::new(input);
     let mut parser = Parser {
         branches,
-        max_expanded_work: None,
     };
     let first = reader.read_game(&mut parser)?.context("PGN has no games")?;
     visit(first)?;
@@ -765,6 +738,21 @@ fn read_pgn_from(
 /// Preview a single mainline. The caller supplies the bounded input reader.
 pub fn preview_pgn(input: impl Read) -> Result<Route> {
     Ok(preview_game(input)?.main)
+}
+
+pub(crate) fn opening_collection(input: impl Read) -> Result<Vec<Route>> {
+    let mut routes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    read_pgn_from(input, true, |record| {
+        let game = record?;
+        for route in std::iter::once(game.main).chain(game.variations) {
+            if seen.insert((route.fen.clone(), route.moves.clone())) {
+                routes.push(route);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(routes)
 }
 
 pub fn preview_game(input: impl Read) -> Result<Pgn> {
@@ -786,7 +774,6 @@ pub fn pgn_record<R: std::io::Read + std::io::Seek>(
     let mut reader = Reader::new(input);
     let mut parser = Parser {
         branches: false,
-        max_expanded_work: None,
     };
     let Some(game) = reader.read_game(&mut parser)? else {
         ensure!(offset != 0, "PGN has no games");
@@ -815,21 +802,12 @@ pub fn parse_pgn(text: &str, branches: bool, limit: usize) -> Result<Vec<Result<
     Ok(games)
 }
 
-#[derive(Debug)]
-pub struct ExpandedPgn;
-impl std::fmt::Display for ExpandedPgn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This PGN expands to too many variation prefixes.")
-    }
-}
-impl std::error::Error for ExpandedPgn {}
-
 pub fn parse_gap_pgn(text: &str) -> Result<Pgn> {
     read_gap_pgn(text.as_bytes())
 }
 
 pub(crate) fn read_gap_pgn(input: impl Read) -> Result<Pgn> {
-    single_authored_pgn(input, 8_000_000)
+    single_authored_pgn(input)
 }
 
 pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
@@ -874,7 +852,7 @@ pub(crate) fn parse_tactic_pgn_controlled(
         .context("PGN has no games")?;
     let start = bytes.len() - reader.get_ref().bytes.len() - reader.buffer().len();
     let tokens = tactic_move_tokens(&bytes[start..], deadline, cancelled)?;
-    let game = single_authored_pgn(TacticPgnBytes { bytes, deadline, cancelled }, 2_000_000)?;
+    let game = single_authored_pgn(TacticPgnBytes { bytes, deadline, cancelled })?;
     ensure!(
         tokens == game.moves_read,
         "The PGN reader did not account for every authored move."
@@ -975,12 +953,10 @@ fn tactic_move_tokens(mut rest: &[u8], deadline: Option<Instant>, cancelled: Opt
     Ok(count)
 }
 
-fn single_authored_pgn(input: impl Read, max_expanded_work: usize) -> Result<Pgn> {
+fn single_authored_pgn(input: impl Read) -> Result<Pgn> {
     let mut reader = Reader::new(input);
     let mut parser = Parser {
         branches: true,
-        // Conservatively bounds both expanded route storage and card contexts.
-        max_expanded_work: Some(max_expanded_work),
     };
     let game = reader
         .read_game(&mut parser)?
@@ -1049,7 +1025,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gap_preparation_bounds_expanded_variations() -> Result<()> {
+    fn gap_preparation_preserves_expanded_variations() -> Result<()> {
         let mut pgn = String::new();
         for move_number in (1..301).step_by(2) {
             pgn.push_str(&format!(
@@ -1068,7 +1044,7 @@ mod tests {
             pgn.push_str("(301. d4) ");
         }
         pgn.push('*');
-        assert!(parse_gap_pgn(&pgn).unwrap_err().is::<ExpandedPgn>());
+        assert_eq!(parse_gap_pgn(&pgn)?.variations.len(), 24);
         Ok(())
     }
 

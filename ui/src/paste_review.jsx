@@ -1,3 +1,4 @@
+import { PgnPicker } from "./pgn_picker.jsx";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { disposableAttempt, readWorkspaceView, subscribeOpeningDisclosure } from "./api.js";
 import { position, Replay } from "./board.jsx";
@@ -79,7 +80,6 @@ export function PasteReview({ dataset, sounds, close }) {
   }
   async function parse() {
     if (busy || !pgn.trim()) return;
-    if (new Blob([pgn]).size > 1048576) return setError("Paste one game up to 1 MiB.");
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -128,7 +128,9 @@ export function PasteReview({ dataset, sounds, close }) {
           } finally { setClearing(false); }
         }}>Clear review</button>
       </div>}
+      <PgnPicker label="Upload game PGN" disabled={busy} scope={dataset} onChoose={setPgn}>
       <label>Game PGN<textarea rows={8} readOnly={busy} value={pgn} onInput={event => setPgn(event.target.value)} /></label>
+      </PgnPicker>
       <button disabled={clearing || busy || !pgn.trim()}>{busy ? "Reading game…" : "Review game"}</button>
       {error && <p role="alert">{error}</p>}
     </form> : !color ? <><h2>Which side did you play?</h2>

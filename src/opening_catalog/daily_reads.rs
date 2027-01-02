@@ -39,7 +39,7 @@ pub(crate) fn exact_route(
          CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,?3)
          CROSS JOIN openings o ON o.id=m.line
          WHERE (h.repertoire,h.color)=(?1,?2)",
-        (repertoire, color, line, byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES)),
+        (repertoire, color, line, byte_limit),
         |row| Ok(RouteRow { line: row.get(0)?, route: row.get(1)?, start_at: row.get(2)? }),
     ).optional()?)
 }
@@ -59,7 +59,6 @@ pub(crate) fn routes_after(
          FROM active_opening_routes WHERE (repertoire_id,color)=(?1,?2) AND id>?3
          ORDER BY id LIMIT ?5";
     let mut stmt = db.prepare_cached(sql)?;
-    let byte_limit = byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES);
     let decode = |row: &rusqlite::Row<'_>| {
         Ok(RouteRow {
             line: row.get(0)?,
@@ -68,7 +67,16 @@ pub(crate) fn routes_after(
         })
     };
     let rows = stmt.query_map((repertoire, color, after, byte_limit, PAGE), decode)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut page = Vec::new();
+    let mut remaining = byte_limit;
+    for row in rows {
+        let row = row?;
+        let size = row.route.as_ref().map_or(0, String::len);
+        if !page.is_empty() && size > remaining { break; }
+        remaining = remaining.saturating_sub(size);
+        page.push(row);
+    }
+    Ok(page)
 }
 
 pub(crate) struct StudyRoutes {
@@ -99,7 +107,7 @@ pub(crate) fn study_routes(
         let Some(row) = exact_route(db, repertoire, color, line, budget)? else {
             return Ok(StudyRoutes { routes: Vec::new(), examined: 0, budget_exhausted: false, next: None });
         };
-        if row.route.is_none() && budget < MAX_PUBLISHED_ROUTE_BYTES {
+        if row.route.is_none() {
             return Ok(StudyRoutes { routes: Vec::new(), examined: 1, budget_exhausted: true, next: None });
         }
         *remaining = budget - row.route.as_ref().map_or(0, String::len);
@@ -119,7 +127,7 @@ pub(crate) fn study_routes(
          WHERE (h.repertoire,h.color)=(?2,?3)
          ORDER BY refs.line";
     let mut stmt = db.prepare_cached(sql)?;
-    let mut rows = stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?;
+    let mut rows = stmt.query((card, repertoire, color, *remaining, after, limit))?;
     let mut routes = Vec::new();
     let mut examined = 0;
     let mut last = None;

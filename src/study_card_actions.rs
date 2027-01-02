@@ -788,7 +788,6 @@ impl TacticEdit {
     ) -> Result<Result<(TacticEditKey, TacticEditChange<tactic_import::Parsed>), Receipt>> {
         validate_identity(db, &self.dataset, &self.request)?;
         self.target.validate()?;
-        tactic_import::ensure_pgn_size(&self.pgn).map_err(tactic_import::Rejection::invalid)?;
         let fingerprint =
             chess::id(&["replace-personal-tactic-v1", &serde_json::to_string(&self)?]);
         if let Some(receipt) = replay(db, &self.request, &fingerprint)? {

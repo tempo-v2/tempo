@@ -1,3 +1,5 @@
+import { pgnBatches, moveText } from "./pgn_records.js";
+import { PgnPicker } from "./pgn_picker.jsx";
 import { issuedAnalysisPath, useCardDetail, useLegacyDraftPermission, useWorkspaceDisclosure } from "./analysis_source.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { AnalyzeLine, EditOpening, editorAddress, renderComparisonEditor } from "./edit_opening.jsx";
@@ -11,7 +13,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import { GamePuzzles } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, readWorkspaceView, retryView, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, readWorkspaceView, retryView, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -197,15 +199,6 @@ function LinePreview({ route }) {
     }
   }, [route]);
   return <small>{preview}</small>;
-}
-
-function downloadOpeningDraft(draft) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(draft)], { type: "application/json" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "tempo-opening.json";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const initial = { fen: new Chess().fen(), moves: [], start_at: 0 };
@@ -441,7 +434,6 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const holdDraft = Boolean(replacementEntry || saveRequest);
   const retainedDestination = fromGame && "retainedDestination" in fromGame ? fromGame.retainedDestination : fromGame?.destination;
   const browserDataset = continuation?.source === "browser" ? continuationDataset : null;
-  const [offlineDraft, setOfflineDraft] = useState(null);
   const [busy, setBusy] = useState(false);
   const [checkingReplacement, setCheckingReplacement] = useState(false);
   const sourceRequest = useRef(null);
@@ -496,13 +488,30 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const currentDraftTool = useRef(draftToolAddress);
   useLayoutEffect(() => { currentDraftTool.current = draftToolAddress; }, [draftToolAddress]);
 
-  function useAnalyzedDraft(moves, variations = draft.variations) {
+  // Retained single-position drafts store alternatives as move arrays.
+  function alternativeRoutes() {
+    return (draft.variations ?? []).map(branch =>
+      Array.isArray(branch) ? { fen: draft.fen, moves: branch } : branch);
+  }
+  function mergeAtCurrentPosition(incoming) {
+    const routes = alternativeRoutes();
+    const [selected, ...alternatives] = mergeAnalysisBranches(
+      [draft.moves, ...routes.filter(r => r.fen === draft.fen).map(r => r.moves)], incoming);
+    if (selected) editDraft({ ...draft, moves: selected, variations: [
+      ...alternatives.map(moves => ({ fen: draft.fen, moves })),
+      ...routes.filter(r => r.fen !== draft.fen),
+    ] });
+  }
+  function showAlternative(index) {
+    const routes = alternativeRoutes();
+    const [selected] = routes.splice(index, 1);
+    editDraft({ ...draft, ...selected, variations: [{ fen: draft.fen, moves: draft.moves }, ...routes] });
+  }
+  function useAnalyzedDraft(moves, variations = []) {
     if (!mounted.current || document.hidden || !draftToolAddress.enabled || currentDraftTool.current !== draftToolAddress) return;
     if ([moves, ...(variations ?? [])].some(branch => branch.length < draft.start_at ||
         draft.moves.slice(0, draft.start_at).some((move, index) => branch[index] !== move))) return;
-    const [selected, ...alternatives] = mergeAnalysisBranches(
-      [draft.moves, ...(draft.variations ?? [])], [moves, ...(variations ?? [])]);
-    if (selected) editDraft({ ...draft, moves: selected, variations: alternatives });
+    mergeAtCurrentPosition([moves, ...(variations ?? [])]);
   }
 
   const draftAnalysis = useWorkspaceAnalysis({ game: draftGame, route: shownDraft,
@@ -520,9 +529,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     const played = play(board, move);
     sounds.play(moveCue(played, board));
     if (draft.moves[draftPly] === move) { setDraftCursor(draftPly + 1); return; }
-    const [selected, ...alternatives] = mergeAnalysisBranches(
-      [draft.moves, ...(draft.variations ?? [])], [[...shownDraft.moves, move]]);
-    editDraft({ ...draft, moves: selected, variations: alternatives });
+    mergeAtCurrentPosition([[...shownDraft.moves, move]]);
     setDraftCursor(draftPly + 1);
   }
 
@@ -601,6 +608,25 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     setReplacementPreview(null);
     setDraft(next);
   }
+  function keepWithout(index) {
+    const branches = [{ fen: draft.fen, moves: draft.moves }, ...alternativeRoutes()];
+    if (!Number.isInteger(index) || !branches[index] || branches.length < 2) return;
+    branches.splice(index, 1);
+    setDraftError("");
+    editDraft({ ...draft, ...branches[0], variations: branches.slice(1) });
+  }
+  function conflictChoices() {
+    if (!replyConflict) return null;
+    const { saved, proposed, branch, other_branch: other } = replyConflict;
+    const canChoose = !busy && !holdDraft && draft.variations?.length && Number.isInteger(branch);
+    return <section aria-label="Review reply conflict">
+      <p>{other == null ? "Saved reply" : "Branch " + (other + 1)} <strong>{saved}</strong> · Proposed reply <strong>{proposed}</strong></p>
+      {canChoose && <button type="button" onClick={() => keepWithout(branch)}>
+        Keep {saved} and remove branch {branch + 1} from draft</button>}
+      {canChoose && Number.isInteger(other) && other !== branch &&
+        <button type="button" onClick={() => keepWithout(other)}>Keep {proposed} and remove branch {other + 1} from draft</button>}
+    </section>;
+  }
   function addLine(source, branchAt) {
     setLastSave(null);
     setCreating(true);
@@ -630,12 +656,33 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     cancelSource();
     setStartingText(text);
   }
-  async function readStartingFile(event) {
-    if (!event.target.files?.length) return;
+  async function loadCollection(blob, signal, progress) {
     const request = beginSource();
+    const cancel = () => request.abort();
+    signal.addEventListener("abort", cancel, { once: true });
     try {
-      await fileText(event, setStartingText, setDraftError, request.signal);
+      const unique = new Map();
+      for await (const {start,end} of pgnBatches(blob, request.signal, undefined, 262144)) {
+        progress("Loading openings " + Math.floor(100 * start / blob.size) + "%");
+        const pgn = await moveText(blob.slice(start,end), request.signal);
+        const body = await disposableAttempt("openings/pgn", { pgn, collection: true }, request.signal, AUTHORING_ATTEMPT_MS);
+        for (const branch of body.routes) {
+          unique.set(JSON.stringify([branch.fen, branch.moves]), branch);
+        }
+      }
+      request.signal.throwIfAborted();
+      if (!unique.size) throw new Error("No opening lines found.");
+      if (!await detachGameDraft(request.signal) || request.signal.aborted) return;
+      sounds.cancel();
+      const [first,...variations] = unique.values();
+      setDraftBranch(null);
+      setOpening(null);
+      setDraftError("");
+      setStartingText("");
+      editDraft({ ...draft, ...first, variations, start_at:0 });
+      notify(unique.size + " distinct lines loaded. Review before saving.");
     } finally {
+      signal.removeEventListener("abort",cancel);
       finishSource(request);
     }
   }
@@ -649,14 +696,21 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       let route;
       try { route = { fen: new Chess(startingText.trim()).fen(), moves: [] }; }
       catch {
-        const body = await disposableAttempt("openings/pgn", { pgn: startingText }, request.signal, AUTHORING_ATTEMPT_MS);
+        const body = await disposableAttempt("openings/pgn", { pgn: startingText, ...(useExistingMoves ? { variations: true } : {}) }, request.signal, AUTHORING_ATTEMPT_MS);
         if (request.signal.aborted) return;
-        route = decodeOpeningPreview(body);
+        route = decodeOpeningPreview(body.main ?? body);
+        if (useExistingMoves && body.main) {
+          route.variations = body.variations.map(entry => {
+            const branch = decodeOpeningPreview(entry);
+            if (branch.fen !== route.fen) throw new Error("The variation starts from a different position.");
+            return branch.moves;
+          });
+        }
       }
       if (!await detachGameDraft(request.signal) || request.signal.aborted) return;
       sounds.cancel();
       setDraftBranch(null);
-      setDraft({ ...draft, ...route, start_at: useExistingMoves ? 0 : route.moves.length });
+      setDraft({ ...draft, variations: [], ...route, start_at: useExistingMoves ? 0 : route.moves.length });
       setOpening(null);
       notify(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
     } catch (error) {
@@ -758,13 +812,12 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     setReplacementPreview(null);
 
     setBusy(true);
-    setOfflineDraft(null);
     const saveDataset = continuationDataset ?? draftDataset ?? dataset;
     const saveSource = continuation?.source ?? "library";
     const saveId = continuationId ?? crypto.randomUUID();
     const request = saveRequest ?? {
       name: displayedName, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
-      ...(draft.variations?.length ? { variations: draft.variations.map(moves => ({ fen: draft.fen, moves })) } : {}),
+      ...(draft.variations?.length ? { variations: alternativeRoutes() } : {}),
       dataset: saveDataset, request: crypto.randomUUID(),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
@@ -846,10 +899,9 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
         setReplyConflict(error.replies);
       }
-      if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
+      if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies && error.replies.other_branch == null) {
         void previewRejectedReplacement(request.start_at, originActive);
       }
-      if (error.code === "content_over_budget" && rejected) setOfflineDraft(request);
       return;
     } finally { if (mounted.current) setBusy(false); }
     if (!originActive()) return;
@@ -1407,7 +1459,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     {reviewReply && <section aria-label="Replace saved reply">
       <h2>Replace the saved reply</h2>
       <p>Review which variations will change, then confirm the replacement.</p>
-      {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+      {conflictChoices()}
       <button className="primary" type="button" disabled={lineEditBlocked || busy || checkingReplacement || dataset !== browserDataset}
         onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
         Review reply replacement
@@ -1489,11 +1541,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
           {pgnImport}
           {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches" inert={draftComparing || undefined}>
             <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>
-            {draft.variations.map((moves, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
-              onClick={() => editDraft({ ...draft, moves, variations: [draft.moves, ...draft.variations.filter((_, i) => i !== index)] })}>
+            {draft.variations.map((_, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
+              onClick={() => showAlternative(index)}>
               View alternative {index + 1}</button>)}
             <button type="button" disabled={busy || holdDraft || !canUseDraftProfile} onClick={() =>
-              editDraft({ ...draft, moves: draft.variations[0], variations: draft.variations.slice(1) })}>Remove displayed branch from draft</button>
+              keepWithout(0)}>Remove displayed branch from draft</button>
           </section>}
           {drafting && <form onSubmit={save} inert={draftComparing || undefined}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
@@ -1543,17 +1595,16 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
               setStartingText("");
               setDraftError("");
               setReplyConflict(null);
-              setOfflineDraft(null);
             }}>Discard line draft</button>
           </form>}
           {drafting && <>
-            {canShowDestination && !browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+            {canShowDestination && !reviewReply && conflictChoices()}
 
-            {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
             {!browserDataset && !holdDraft && !draftComparing && <details open className="opening-import">
               <summary>Paste or upload PGN, or paste FEN</summary>
+              <PgnPicker label="Upload opening PGN" disabled={busy || holdDraft} scope={dataset} onChoose={changeStartingText} onAll={loadCollection}>
               <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
-              <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
+              </PgnPicker>
               <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
               <button disabled={!startingText.trim()} onClick={() => chooseStart(true)}>Use these moves as the line</button>
             </details>}

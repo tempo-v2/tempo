@@ -1,6 +1,6 @@
-const MAX_PGN_BYTES = 64 * 1024 * 1024;
+import { pgnBatches, moveText } from "./pgn_records.js";
 // Match the Games PGN JSON ingress envelope, including escaping and identity.
-const MAX_UPLOAD_BODY_BYTES = MAX_PGN_BYTES * 2 + 4096;
+const MAX_UPLOAD_BODY_BYTES = 128 * 1024 * 1024 + 4096;
 
 export function fitsGameUploadBody(command, limit = MAX_UPLOAD_BODY_BYTES) {
   const { pgn } = command;
@@ -69,7 +69,10 @@ function validateUpload(command, dataset) {
   if (command?.dataset !== dataset ||
       typeof command.request !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(command.request) ||
       typeof command.username !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(command.username.trim()) ||
-      typeof command.pgn !== "string" || !command.pgn.trim() || new Blob([command.pgn]).size > MAX_PGN_BYTES) {
+      (command.source instanceof Blob
+        ? !Array.isArray(command.windows) || !Number.isSafeInteger(command.index) ||
+          command.windows[command.index]?.request !== command.request
+        : typeof command.pgn !== "string" || !command.pgn.trim())) {
     throw new Error("The stored games upload is invalid.");
   }
 }
@@ -83,7 +86,7 @@ export function saveGameUpload(dataset, username, pgn) {
   // A lone UTF-16 surrogate serializes to an escape that the JSON decoder
   // cannot decode as Unicode. Apply preflight only to new, unsent commands.
   if (/[\uD800-\uDFFF]/u.test(pgn)) throw new Error("Enter valid Unicode PGN text.");
-  if (!fitsGameUploadBody(command)) throw new Error("The encoded PGN request is too large. Choose a smaller PGN.");
+  if (!fitsGameUploadBody(command)) return beginCollection(dataset, username, new Blob([pgn]));
   return retainGameUpload(command);
 }
 
@@ -100,5 +103,41 @@ export function retainGameUpload(command) {
 export function clearGameUpload({ dataset, request }) {
   return uploadRecord(dataset, "readwrite", (prior, store) => {
     if (prior?.request === request) store.delete(dataset);
+  });
+}
+
+// Store the original Blob once. A retry resumes the exact in-flight window,
+// including when its response was lost before this checkpoint advanced.
+export async function beginCollection(dataset, username, source, signal, progress) {
+  const windows = [];
+  for await (const { start, end } of pgnBatches(source, signal, progress)) {
+    windows.push({ start, end, request: crypto.randomUUID() });
+  }
+  signal?.throwIfAborted();
+  const command = { dataset, username, request: windows[0].request, source, windows, index: 0 };
+  const saved = await retainGameUpload(command);
+  if (saved.request !== command.request) throw new Error("A previous PGN upload is awaiting confirmation. Reload to resume it.");
+  return saved;
+}
+
+export async function collectionWindow(command) {
+  const { source, windows, index, dataset, username, request } = command;
+  const { start, end } = windows[index];
+  const slice = source.slice(start, end);
+  // The archive stores moves and game tags. A single annotated game can
+  // exceed a transport window, so read its move text incrementally.
+  const pgn = slice.size > 4194304 ? await moveText(slice) : await slice.text();
+  return { dataset, username, request, pgn };
+}
+
+export function advanceCollection(command) {
+  const { dataset, request, index } = command;
+  return uploadRecord(dataset, "readwrite", (prior, store) => {
+    if (!prior || prior.request !== request || prior.index !== index) throw new Error("Reload the current upload to resume.");
+    const next = prior.windows[index + 1];
+    if (!next) { store.delete(dataset); return null; }
+    const updated = { ...prior, request: next.request, index: index + 1 };
+    store.put(updated, dataset);
+    return updated;
   });
 }

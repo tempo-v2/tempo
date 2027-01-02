@@ -288,7 +288,7 @@ async fn replacement_preview_rejects_equal_revisions_from_a_different_dataset() 
 }
 
 #[tokio::test]
-async fn oversized_replacement_is_rejected_before_any_write() -> Result<()> {
+async fn large_replacement_switches_catalog_without_inline_archival() -> Result<()> {
     use std::fmt::Write;
 
     let directory = tempfile::tempdir()?;
@@ -324,28 +324,17 @@ async fn oversized_replacement_is_rejected_before_any_write() -> Result<()> {
         Some(crate::uploads::Staging::start(&path)?),
     ));
     let view = crate::http_analysis::post_gap_preview(&app, &draft, &choices).await?;
-    assert_eq!(view["replacement"]["over_budget"], true);
+    assert_eq!(view["replacement"]["over_budget"], false);
     assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 1);
     let request = confirmed_replacement(draft, choices, dataset, &view)?;
     let command = request.command.clone();
-    let before = writer.foreground(|db| Ok(db.total_changes())).await?;
-    let error = crate::http_analysis::replace_gap(
-        State(axum::extract::FromRef::from_ref(&app)),
-        Json(request),
-    )
-    .await
-    .err()
-    .context("An oversized replacement must be rejected")?;
-    assert!(
-        error.0.is::<opening_replacement::OverBudget>(),
-        "expected the typed budget refusal before the first write, received: {:#}",
-        error.0,
-    );
-    assert_eq!(writer.foreground(|db| Ok(db.total_changes())).await?, before);
-    let db = Database::read(&path)?;
-    assert!(receipt(&db, &command)?.is_none());
-    let saved = catalog::current_opening_reply(&db, &repertoire, &position)?.unwrap();
-    assert_eq!(first_reply(&saved.answers)?, "f1b5");
+    let Json(saved)=crate::http_analysis::replace_gap(
+        State(axum::extract::FromRef::from_ref(&app)),Json(request)
+    ).await.map_err(|e|e.0)?;
+    let db=Database::read(&path)?;
+    assert_eq!(receipt(&db,&command)?,Some(saved));
+    let published=catalog::current_opening_reply(&db,&repertoire,&position)?.unwrap();
+    assert_eq!(first_reply(&published.answers)?,"f1c4");
     Ok(())
 }
 
@@ -1204,7 +1193,7 @@ fn schema43_partial_first_line_preserves_progress_and_indexes_prefix_on_resume()
         for card in &plan.cards[..24] {
             old.execute("INSERT OR IGNORE INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version,context)
                     VALUES(?1,'opening','Knights','white',?2,?3,?4,?5,?6,?7)",
-                (&card.id(&repertoire),&card.fen,&card.position,&card.answers,&repertoire,&card.version,&card.context))?;
+                (&card.id(&repertoire),&card.fen,&card.position,&card.answers,&repertoire,&card.version,&card.context_json()?))?;
         }
         let confirmed = coverage::revision(&old, &repertoire)?;
         old.execute(

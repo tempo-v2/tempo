@@ -22,11 +22,10 @@ function pendingImport(storage, journal, scope) {
   try {
     const stored = storage.getItem(journal);
     if (stored === null) return null;
-    if (stored.length > 1024 * 1024) return undefined;
     const command = JSON.parse(stored);
     if (command?.dataset === scope.dataset && command.repertoire === scope.repertoire &&
         command.color === scope.color && typeof command.request === "string" && /^[a-f0-9]{32}$/.test(command.request) &&
-        Array.isArray(command.notes) && command.notes.length > 0 && command.notes.length <= 128 &&
+        Array.isArray(command.notes) && command.notes.length > 0 &&
         command.notes.every(row => validNote(row?.note) && live(row.note) && validRevision(row.expected) &&
           mistakeSan(row, scope.color))) return command;
   } catch {
@@ -69,9 +68,16 @@ function downloadNotes({ source, incoming }, rows) {
 }
 
 async function lookup(input, signal) {
-  const snapshot = await disposableAttempt(endpoint + "/preview", input.query, signal, AUTHORING_ATTEMPT_MS);
-  signal.throwIfAborted();
-  return projectNotes(input, snapshot?.notes, input.query.color);
+  const rows = [];
+  const { notes, ...scope } = input.query;
+  for (let offset = 0; offset < notes.length; offset += 128) {
+    const snapshot = await disposableAttempt(endpoint + "/preview",
+      { ...scope, notes: notes.slice(offset, offset + 128) }, signal, AUTHORING_ATTEMPT_MS);
+    signal.throwIfAborted();
+    if (!Array.isArray(snapshot?.notes)) throw new Error("Mistake note preview unavailable.");
+    rows.push(...snapshot.notes);
+  }
+  return projectNotes(input, rows, scope.color);
 }
 
 function Transfer({ journal, scope, active }) {
@@ -174,7 +180,6 @@ function Transfer({ journal, scope, active }) {
         return;
       }
       clearFile();
-      if (file.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
       const source = await file.text();
       signal.throwIfAborted();
       const incoming = readMistakes(source);
@@ -203,10 +208,6 @@ function Transfer({ journal, scope, active }) {
       notes: preview.map(({ previous, ...row }) => row),
     };
     const payload = JSON.stringify(command);
-    if (new TextEncoder().encode(payload).length > 1024 * 1024) {
-      setStatus("Import exceeds 1 MiB.");
-      return;
-    }
     try {
       const saved = storage.getItem(journal);
       if (saved !== null && saved !== payload) {
@@ -224,15 +225,23 @@ function Transfer({ journal, scope, active }) {
     setPending(command);
     setSaving(true);
     try {
-      const receipt = await commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS);
-      if (receipt?.request !== command.request || receipt.saved !== command.notes.length) {
-        throw new Error("Import confirmation missing.");
+      // Each group has a stable receipt. A lost response repeats the exact
+      // command, including its original expected revisions.
+      for (let offset = 0; offset < command.notes.length; offset += 128) {
+        const request = offset === 0 ? command.request :
+          command.request.slice(0, 20) + offset.toString(16).padStart(12, "0");
+        const part = { ...command, request, notes: command.notes.slice(offset, offset + 128) };
+        const receipt = await commandAttempt(endpoint, part, AUTHORING_ATTEMPT_MS);
+        if (receipt?.request !== request || receipt.saved !== part.notes.length) {
+          throw new Error("Import confirmation missing.");
+        }
+        setStatus("Imported " + Math.min(offset + 128, command.notes.length) + " of " + command.notes.length + " notes.");
       }
       request.current?.abort();
       clearFile();
       if (storage.getItem(journal) === payload) storage.removeItem(journal);
       setPending(null);
-      setStatus("Imported " + receipt.saved + " notes.");
+      setStatus("Imported " + command.notes.length + " notes.");
     } catch (error) {
       if (error.code === "mistake_import_rejected") {
         if (storage.getItem(journal) === payload) storage.removeItem(journal);

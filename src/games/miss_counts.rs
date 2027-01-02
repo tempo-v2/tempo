@@ -72,8 +72,8 @@ pub fn prefixes(
         "Invalid archived mismatch ply"
     );
     let bytes: Vec<u8> = db.query_row(
-        "SELECT game_ir FROM games WHERE id=?1 AND octet_length(game_ir)<=?2",
-        params![game, Mainline::MAX_ENCODED_BYTES],
+        "SELECT game_ir FROM games WHERE id=?1",
+        params![game],
         |row| row.get(0),
     )?;
     let game = Mainline::decode(&bytes)?;

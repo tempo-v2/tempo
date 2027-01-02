@@ -58,7 +58,7 @@ function validLineEdit(entry, dataset) {
       validRepertoireScope({ id: command.repertoire, color: command.color }) &&
       Number.isSafeInteger(command.revision) && command.revision >= 0 &&
       /^[a-f0-9-]{36}$/.test(command.request) && /^[a-f0-9]{64}$/.test(command.preview) &&
-      Array.isArray(command.moves) && command.moves.length > 0 && command.moves.length <= 1024 &&
+      Array.isArray(command.moves) && command.moves.length > 0 &&
       command.moves.every(move => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move));
   }
   if (command?.kind === "remove_reply") {
@@ -70,7 +70,7 @@ function validLineEdit(entry, dataset) {
       typeof command.line_id !== "string" || !command.line_id ||
       !Number.isSafeInteger(command.revision) || command.revision < 0) return false;
   if (command.kind === "replace_reply") {
-    return Number.isSafeInteger(command.ply) && command.ply >= 0 && command.ply < 1024 &&
+    return Number.isSafeInteger(command.ply) && command.ply >= 0 &&
       typeof command.movement === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(command.movement) &&
       typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request) &&
       (command.preview === undefined || /^[a-f0-9]{64}$/.test(command.preview)) &&
@@ -80,7 +80,7 @@ function validLineEdit(entry, dataset) {
     (entry.expectedArchived !== undefined && typeof entry.expectedArchived !== "boolean") ||
     (Array.isArray(command.moves) && command.moves.length === 0 && entry.expectedArchived === false))) return false;
   return (command.kind === undefined || command.kind === "edit_route" || command.kind === "trim_route") && Array.isArray(command.moves) &&
-    (command.kind === "trim_route" || command.moves.length > 0) && command.moves.length <= 1024 && command.moves.every(move => typeof move === "string");
+    (command.kind === "trim_route" || command.moves.length > 0) && command.moves.every(move => typeof move === "string");
 }
 
 function watchPending(refresh) {

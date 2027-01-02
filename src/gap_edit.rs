@@ -176,10 +176,6 @@ fn build_with_disclosure(
     mut disclosure: Option<&mut Disclosure>,
 ) -> Result<(Edit, Vec<String>)> {
     ensure!(!stopped(), writer::Unavailable);
-    ensure!(
-        draft.pgn.len() <= 128 * 1024,
-        "Paste one PGN up to 128 KiB."
-    );
     let (scan, mut revision, gap) = if let Some(repertoire) = &draft.priority_repertoire {
         if let Some(disclosure) = disclosure.as_deref_mut() {
             match coverage::priority::authoring_proof(c, &draft.report, draft.gap, &disclosure.withheld)? {
@@ -220,15 +216,6 @@ fn build_with_disclosure(
     let game = chess::read_gap_pgn(GapPgnInput {
         bytes: draft.pgn.as_bytes(),
         stopped,
-    })
-    .map_err(|error| {
-        if error.is::<chess::ExpandedPgn>() {
-            anyhow::anyhow!(
-                "This PGN expands to too many variations. Split it into smaller continuations."
-            )
-        } else {
-            error
-        }
     })?;
     let mut plans = vec![];
     let mut included = HashSet::new();
@@ -450,7 +437,7 @@ fn describe_conflict(
     let mut transposition = false;
     let mut proposals = BTreeMap::<&str, (Reply, bool)>::new();
     for card in cards {
-        let route: chess::Route = serde_json::from_str(&card.context)?;
+        let route: chess::Route = serde_json::from_str(&card.context_json()?)?;
         let different = saved_route
             .as_ref()
             .map(|saved| same_route(saved, &route))
@@ -662,17 +649,12 @@ pub(crate) async fn preview(
                         edit.revision,
                         line_revision,
                     )?;
-                    let over_budget = !opening_authoring::replacement_fits(
-                        tx,
-                        &replacement,
-                        GAP_REPLACEMENT_WRITE_LIMIT,
-                    )?;
                     edit.preview["replacement"] = json!({
                         "command":identity,
                         "revision":edit.revision,
                         "line_revision":line_revision,
                         "impact":replacement.impact,
-                        "over_budget":over_budget,
+                        "over_budget":false,
                     });
                 }
                 Some(line_revision)
@@ -858,13 +840,38 @@ pub async fn replace(
             );
             let mut replacement = plan_replacement(tx, &preview, &edit, stopped)?;
             disclosure.replacement(&replacement, stopped)?;
-            let batches = replacement_edges(tx, &mut edit, &mut replacement, stopped)?;
-            Ok(Ok((edit, replacement, disclosure, batches)))
+            let batches = if opening_authoring::replacement_fits(tx,&replacement,GAP_REPLACEMENT_WRITE_LIMIT)? {
+                Some(replacement_edges(tx, &mut edit, &mut replacement, stopped)?)
+            } else { None };
+            let lines=edit.plans.iter().map(|plan|catalog::opening_destination(tx,plan,Some(&edit.repertoire)).map(|(id,_)|id)).collect::<Result<Vec<_>>>()?;
+            Ok(Ok((edit, replacement, disclosure, batches,lines)))
         },
     )
     .await?;
     match prepared {
-        Ok((edit, replacement, disclosure, batches)) => {
+        Ok((mut edit, replacement, disclosure, None,lines)) => {
+            let revision=replacement.line_revision;
+            let pending=opening_authoring::Publisher(writer.clone()).stage_shared(
+                edit.dataset.clone(),edit.repertoire.clone(),std::mem::take(&mut edit.plans),
+                disclosure.exposed.iter().cloned().collect(),Some(replacement),deadline
+            ).await.map_err(ApiError)?;
+            writer.foreground_until(deadline,move|db|{
+                let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                crate::db::check_dataset(&tx,&edit.dataset)?;
+                if let Some(prior)=receipt(&tx,&edit.command)?{return Ok(prior);}
+                disclosure.recheck(&withheld(&tx)?)?;
+                ensure!(coverage::revision(&tx,&edit.repertoire)?==edit.revision &&
+                    opening_replacement::revision(&tx,&edit.repertoire)?==revision,Stale);
+                let before=tx.total_changes();
+                pending.publish(&tx)?;
+                let reply=json!({"command":edit.command,"lines":lines});
+                opening_replacement::record_receipt(&tx,&edit.command,&reply)?;
+                catalog::check_opening_write_budget(&tx,before)?;
+                tx.commit()?;
+                Ok(reply)
+            }).await.map(Json).map_err(ApiError)
+        }
+        Ok((edit, replacement, disclosure, Some(batches),_)) => {
             // No route is visible until the atomic head/membership change.
             // An interrupted save can reuse only identical immutable references.
             let disclosure = std::sync::Arc::new(disclosure);

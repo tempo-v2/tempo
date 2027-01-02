@@ -1,4 +1,4 @@
-import { MAX_PLIES, mergeAnalysisBranches } from "./analysis_pgn.js";
+import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { readWorkspaceView, readViewWithRetry, retryView, subscribeOpeningDisclosure, visibleRead } from "./api.js";
@@ -24,8 +24,7 @@ function restore(dataset) {
     // Saved example routes are disclosure-scoped server reads. Every visit
     // must obtain them again rather than restoring the previously shown tape.
     if (saved.analysis?.sourceLine || usesSavedTape(saved.analysis)) saved.analysis = null;
-    if (saved.game.length > MAX_PLIES || saved.analysis?.moves.length > MAX_PLIES ||
-      !Number.isInteger(saved.gamePly) || saved.gamePly < 0 || saved.gamePly > saved.game.length) return fresh;
+    if (!Array.isArray(saved.game) || !Number.isInteger(saved.gamePly) || saved.gamePly < 0 || saved.gamePly > saved.game.length) return fresh;
     if (saved.analysis && (!Number.isInteger(saved.analysis.ply) ||
       saved.analysis.ply < 0 || saved.analysis.ply > saved.analysis.moves.length)) return fresh;
     position({ fen: rootFen, moves: saved.game });
@@ -235,7 +234,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
     }
   }
   const validStart = checkingHandoff && start.dataset === dataset && start.route?.fen === rootFen &&
-    Array.isArray(start.route.moves) && start.route.moves.length > 0 && start.route.moves.length <= MAX_PLIES &&
+    Array.isArray(start.route.moves) && start.route.moves.length > 0 &&
     typeof start.book?.id === "string" && start.book.id && ["white", "black"].includes(start.book.color);
   if (checkingHandoff && (handoff.origin !== session || notation)) {
     setHandoff({ ...handoff, state: "cancelled" });
@@ -415,7 +414,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   }
 
   function enter(move) {
-    if (ply >= MAX_PLIES || !legalMoves.includes(move)) return;
+    if (!legalMoves.includes(move)) return;
     const board = position(route);
     const played = play(board, move);
     sounds.play(moveCue(played, board));
@@ -554,14 +553,14 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           history={history} ply={ply} seek={seek} analysis={analyzing ? workspace : { ...workspace, arrows }}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analyzing ? "Analysis moves" : "Game moves"}
-          onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
+          onMove={enter} onRejectedMove={() => sounds.play("illegal")} />
       </div>
       <div>
         <div inert={comparingEdit || undefined}>
         <div className="book-actions">
         {selected && !replyWithheld && chosen && <>
           {options.length > 0 && <div role="group" className="controls book-options" aria-label="Repertoire moves">
-            {options.map(({ uci, san }) => <button key={uci} type="button" disabled={ply >= MAX_PLIES} onClick={() => enter(uci)}>{san}</button>)}
+            {options.map(({ uci, san }) => <button key={uci} type="button" onClick={() => enter(uci)}>{san}</button>)}
           </div>}
           {!options.length && inBook && <small>Book ends here.</small>}
           {!analysis && departed && <div className="controls">
@@ -584,14 +583,13 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           allowContinuation={!analyzing} compact={!analyzing} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         </div>
-        {ply >= MAX_PLIES && <small role="status">Move limit reached. Step back to play another move.</small>}
         <details open={analyzing || !selected ? true : undefined} className="book-input">
           <summary>Type a move</summary>
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}
             onChange={event => { setNotation(event.target.value); setNotationError(""); }} /></label>
-          <button type="submit" disabled={!notation.trim() || ply >= MAX_PLIES}>Play move</button>
+          <button type="submit" disabled={!notation.trim()}>Play move</button>
         </form>
         {notationError && <p role="alert">{notationError}</p>}
         </details>

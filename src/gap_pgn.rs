@@ -455,10 +455,6 @@ pub(crate) fn correct_until(
         restored.push_str(text);
     }
     let pgn = restored.trim().to_owned();
-    ensure!(
-        pgn.len() <= 128 * 1024,
-        "The corrected PGN exceeds 128 KiB. Edit the draft directly."
-    );
     chess::read_gap_pgn(CorrectionInput { bytes: pgn.as_bytes(), stopped })?;
     Ok(Correction {
         pgn,

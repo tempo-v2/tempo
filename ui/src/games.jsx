@@ -2,8 +2,8 @@ import { useTacticalReport } from "./tactical_report.js";
 import { PasteReview } from "./paste_review.jsx";
 import { AnalyzeLine } from "./edit_opening.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readViewWithRetry, visibleRead } from "./api.js";
-import { clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
+import { beginCollection, advanceCollection, collectionWindow, clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
 import { BetterCaptures } from "./better_captures.jsx";
@@ -138,6 +138,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const confirmRepertoire = useCallback(value => setRepertoireChoice({ game, value }), [game]);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
+  const [uploadProgress, setUploadProgress] = useState("");
+  const uploadAbort = useRef(null);
+  useEffect(() => () => uploadAbort.current?.abort(), []);
   const [acceptedUpload, setAcceptedUpload] = useState(null);
   const [pendingUpload, setPendingUpload] = useState(null);
   const uploadScope = useRef({ revision: 0, dataset: null });
@@ -326,14 +329,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     if (uploadScope.current !== scope || command.dataset !== scope.dataset) return false;
     setPendingUpload(command);
     setUsername(command.username);
-    setPgn(command.pgn);
+    setPgn(command.source ?? command.pgn);
     return true;
   }
   function releaseUpload(command, clearFields) {
     setPendingUpload(prior => prior?.dataset === command.dataset && prior.request === command.request ? null : prior);
     if (clearFields) {
       setUsername(value => value === command.username ? "" : value);
-      setPgn(value => value === command.pgn ? "" : value);
+      setPgn(value => value === (command.source ?? command.pgn) ? "" : value);
     }
   }
   async function restoreUpload(event) {
@@ -368,7 +371,48 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       const uploadUsername = pendingUpload?.username ?? username.trim();
       if (!pendingUpload) {
         if (!/^[a-zA-Z0-9_-]{1,80}$/.test(uploadUsername)) throw new Error("Enter a valid PGN player name.");
-        if (!pgn.trim() || new Blob([pgn]).size > 64 * 1024 * 1024) throw new Error("Enter games PGN up to 64 MiB.");
+        if (!(pgn instanceof Blob) && !pgn.trim()) throw new Error("Enter games PGN.");
+      }
+      if (pendingUpload?.source || (!pendingUpload && (pgn instanceof Blob || new Blob([pgn]).size > 4194304))) {
+        const controller = new AbortController();
+        uploadAbort.current = controller;
+        const signal = controller.signal;
+        command = pendingUpload ?? await beginCollection(scope.dataset, uploadUsername,
+          pgn instanceof Blob ? pgn : new Blob([pgn]), signal,
+          (bytes, size) => setUploadProgress("Indexing games " + Math.floor(100 * bytes / size) + "%"));
+        if (!command.source || command.username !== uploadUsername) {
+          showPendingUpload(command, scope);
+          throw new Error("Confirm the previous upload first.");
+        }
+        while (command) {
+          signal.throwIfAborted();
+          if (!showPendingUpload(command, scope)) return;
+          const part = await collectionWindow(command);
+          const label = "Batch " + (command.index + 1) + " of " + command.windows.length;
+          let receipt;
+          for (let retry = 0; ; retry++) {
+            signal.throwIfAborted();
+            if (uploadScope.current !== scope) return;
+            setUploadProgress(label + (retry ? " · waiting for the importer" : ""));
+            try { receipt = await commandAttempt("games/uploads", part, AUTHORING_ATTEMPT_MS); break; }
+            catch (failure) {
+              if (failure.code !== "staging_unavailable" || retry >= 30) throw failure;
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+          }
+          if (!Number.isSafeInteger(receipt?.id) || receipt.id <= 0 ||
+              receipt.request !== part.request || receipt.dataset !== part.dataset) {
+            throw new Error("Retry to confirm the current games batch.");
+          }
+          const complete = command;
+          command = await advanceCollection(complete);
+          if (!command && uploadScope.current === scope) {
+            releaseUpload(complete, true);
+            setAcceptedUpload(scope);
+            refreshJobs.current?.();
+          }
+        }
+        return;
       }
       command = pendingUpload
         ? await retainGameUpload(pendingUpload)
@@ -394,7 +438,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         if (command && error.code === "game_dataset_changed") releaseUpload(command, true);
         const refused = command && error.status === 422 && error.code === "game_upload_payload_rejected" &&
           error.dataset === command.dataset && error.request === command.request;
-        if (command && (error.code === "game_upload_conflict" || refused)) {
+        if (command && !command.source && (error.code === "game_upload_conflict" || refused)) {
           try {
             await clearGameUpload(command);
             if (uploadScope.current === scope) releaseUpload(command, false);
@@ -404,15 +448,11 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         }
         if (!scope || uploadScope.current === scope) setError(error.message);
       }
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); setUploadProgress(""); }
   }
   function chooseUploadFile(event) {
-    const revision = uploadScope.current.revision;
-    fileText(event, text => {
-      if (uploadScope.current.revision === revision) setPgn(text);
-    }, setError);
+    const file = event.target.files?.[0];
+    if (file) setPgn(file);
     event.target.value = "";
   }
   function clearReplay() {
@@ -563,7 +603,10 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           <button onClick={settings}>Set provider usernames</button>
           <form onSubmit={submitUpload}>
             <label>PGN player name<input required readOnly={busy || !!pendingUpload} value={username} onInput={(e) => setUsername(e.target.value)} /></label>
-            <label>Games PGN<textarea required readOnly={busy || !!pendingUpload} value={pgn} onInput={(e) => setPgn(e.target.value)} /></label>
+            <label>Games PGN<textarea required={!(pgn instanceof Blob)} readOnly={busy || !!pendingUpload}
+              value={pgn instanceof Blob ? "" : pgn} onInput={(e) => setPgn(e.target.value)} /></label>
+            {pgn instanceof Blob && <p>{pgn.name || "Games PGN"} · {pgn.size.toLocaleString()} bytes</p>}
+            {uploadProgress && <p role="status">{uploadProgress}</p>}
             <label>Upload games PGN<input type="file" disabled={busy || !!pendingUpload} accept=".pgn,text/plain" onChange={chooseUploadFile} /></label>
             <button className="primary" disabled={busy}>{pendingUpload ? "Retry PGN import" : "Import PGN"}</button>
           </form>

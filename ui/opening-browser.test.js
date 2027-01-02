@@ -151,7 +151,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteAnalysis: true },
     { label: "saved move arrows disappear when Study becomes active in visible and hidden tabs", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], hiddenOptions: true },
-    { label: "SAN buttons respect the route limit after a transposition", dataset: "A",
+    { label: "SAN buttons continue past 1024 plies after a transposition", dataset: "A",
       moves: Array(256).fill(["g1f3", "g8f6", "f3g1", "f6g8"]).flat(),
       san: Array.from({ length: 512 }, (_, i) => [`${i+1}. ${i%2 ? "Ng1" : "Nf3"}`, `${i+1}… ${i%2 ? "Ng8" : "Nf6"}`]).flat(),
       selected: true, matched: 1024, next: ["e2e4"] },
@@ -512,8 +512,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           return;
         }
         if (moves.length === 1024) {
-          assert.equal(document.querySelector(".book-options button").disabled, true);
-          assert.match(document.body.textContent, /Move limit reached/);
+          assert.equal(document.querySelector(".book-options button").disabled, false);
+          assert.doesNotMatch(document.body.textContent, /Move limit reached/);
           return;
         }
         if (repliesWithheld) {

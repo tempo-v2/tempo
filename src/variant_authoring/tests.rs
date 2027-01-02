@@ -138,8 +138,8 @@ fn multi_branch_override_rejects_a_conflicting_shared_tail() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn multi_branch_variant_write_rejects_before_exceeding_the_transaction_budget() -> Result<()> {
+#[tokio::test]
+async fn multi_branch_variant_write_stages_beyond_one_transaction() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut db = Database::init(&root.path().join("variant-budget.sqlite"))?;
     let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main;
@@ -157,7 +157,7 @@ fn multi_branch_variant_write_rejects_before_exceeding_the_transaction_budget() 
         next.play_unchecked(opponent);
         let reply = chess::parse_move(&next, "g1f3")?;
         next.play_unchecked(reply);
-        for continuation in next.legal_moves().into_iter().take(2) {
+        for continuation in next.legal_moves().into_iter().take(7) {
             let mut final_board = next.clone();
             let continuation_uci = chess::uci(continuation);
             final_board.play_unchecked(continuation);
@@ -168,22 +168,49 @@ fn multi_branch_variant_write_rejects_before_exceeding_the_transaction_budget() 
         }
     }
     let (lines, _) = prepare_lines(&db, &base, "white", variant, lines, true, &|| false)?;
-    assert!(lines.len() * 5 > catalog::ONLINE_WRITE_LIMIT);
+    assert!(lines.len() > catalog::ONLINE_WRITE_LIMIT);
     let dataset = crate::db::dataset(&db)?;
     let initial_basis = basis(&db, &base, "white", variant)?;
     let before = db.total_changes();
-    let result = commit_save(&mut db, Edit {
-        dataset, base: base.clone(), color: "white".into(), variant: variant.into(),
-        basis: initial_basis.clone(), mutation: Mutation::WriteVariant(lines),
+    let edit = || Edit {
+        dataset:dataset.clone(), base: base.clone(), color: "white".into(), variant: variant.into(),
+        basis: initial_basis.clone(), mutation: Mutation::WriteVariant(lines.clone()),
         command: "over-budget".into(), destination: "variant".into(), comparison: None,
         variant_name: "Fixture".into(), shared_reentry: false, addressed_positions: BTreeSet::new(), priority: None,
-    }, "fixture-draft", Address::Gap { report: "fixture".into(), gap: 0 });
+    };
+    let result = commit_save(&mut db, edit(), "fixture-draft", Address::Gap { report: "fixture".into(), gap: 0 });
     assert!(result.is_err_and(|error| error.is::<catalog::OverBudget>()));
     assert!(db.total_changes() - before < catalog::ONLINE_WRITE_LIMIT as u64,
         "rolled-back writes count against the physical transaction budget");
     assert_eq!(basis(&db, &base, "white", variant)?, initial_basis);
     assert_eq!(db.query_row("SELECT count(*) FROM opening_variant_line WHERE variant=?1", [variant], |row| row.get::<_, usize>(0))?, 0);
     assert!(crate::opening_replacement::receipt(&db, "over-budget")?.is_none());
+    let batch = publication::Batch::new(edit(),"fixture-draft".into(),Address::Gap {report:"fixture".into(),gap:0}, &||false)?;
+    // Simulate an earlier interrupted stage that indexed 129 hidden routes.
+    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<129)
+        INSERT INTO opening_variant_line(variant,id,route,start_at,replaces,first_epoch)
+        SELECT ?1,printf('temp%d',i),?2,0,1,1 FROM n",(variant,serde_json::to_string(&route)?))?;
+    db.execute("INSERT INTO opening_variant_position(variant,position,line,first_epoch)
+        SELECT variant,'hidden',id,first_epoch FROM opening_variant_line WHERE variant=?1",[variant])?;
+    assert!(!opening_variants::has_local_coverage_address(&db,variant,"hidden")?);
+    let writer=crate::writer::Writer::start(db,None)?;
+    let receipt=publication::publish(writer.clone(),batch).await?;
+    assert_eq!(receipt["command"],"over-budget");
+    let db=Database::read(&root.path().join("variant-budget.sqlite"))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM opening_variant_line l JOIN opening_variant v ON v.id=l.variant WHERE l.variant=?1 AND l.first_epoch<=v.published_epoch AND l.archived=0",[variant],|r|r.get::<_,usize>(0))?,lines.len());
+    assert_eq!(basis(&db,&base,"white",variant)?.variant,initial_basis.variant+1);
+    assert!(!opening_variants::has_local_coverage_address(&db,variant,"hidden")?);
+    let ids=db.prepare("SELECT id FROM opening_variant_line WHERE variant=?1 AND archived=0")?
+        .query_map([variant],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(ids.len(),lines.len());
+    let mut removal=edit();
+    removal.command="remove-many".into();
+    removal.basis=basis(&db,&base,"white",variant)?;
+    removal.mutation=Mutation::ArchiveVariant(ids);
+    let batch=publication::Batch::new(removal,"remove".into(),Address::Gap {report:"fixture".into(),gap:0},&||false)?;
+    publication::publish(writer.clone(),batch).await?;
+    writer.close();
+    assert!(opening_variants::replacement_page(&db,variant,&[],&||false)?.0.is_empty());
     Ok(())
 }
 

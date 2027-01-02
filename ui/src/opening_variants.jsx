@@ -1,3 +1,4 @@
+import { PgnPicker } from "./pgn_picker.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Chess } from "chess.js";
@@ -483,8 +484,10 @@ export function VariantEditor({
   const engine = comparison?.evaluation;
   return <fieldset disabled={disabled || busy}>
     <legend>{override ? "Add a replacement move" : "Fill this gap"}</legend>
-    <label>{override ? "PGN with the alternate move" : "Continue this PGN"} <textarea maxLength={16384} value={pgn}
+    <PgnPicker label="Upload variant PGN" scope={dataset} disabled={disabled || busy} onChoose={text => change(() => setPgn(text))}>
+    <label>{override ? "PGN with the alternate move" : "Continue this PGN"} <textarea value={pgn}
       onInput={event => change(() => setPgn(event.target.value))} /></label>
+    </PgnPicker>
     {override && <label>First move to replace <select value={ply} onChange={event => change(() => setPly(event.target.value))}>
       <option value="">Select your alternate move</option>
       {choices.map(choice => <option key={choice.ply} value={choice.ply}>{choice.label}</option>)}

@@ -99,7 +99,7 @@ export function isContinuationSaveReceipt(receipt, request) {
 
 const continuationSaveRejections = new Map([
   ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409],
-  ["opening_answer_withheld", 409], ["content_over_budget", 413],
+  ["opening_answer_withheld", 409], ["stale_gap", 409],
 ]);
 
 export function isContinuationSaveRejection(error) {

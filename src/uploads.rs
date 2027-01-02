@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) use crate::game_payload_store::{MAX_PGN, Unavailable};
+pub(crate) use crate::game_payload_store::Unavailable;
 
 const MANUAL_RETRY_MILLIS: i64 = 30_000;
 
@@ -838,7 +838,8 @@ mod tests {
 
         let chunks_written = Arc::new(AtomicUsize::new(0));
         let committed_chunks = chunks_written.clone();
-        let half_chunks = MAX_PGN / 2 / CHUNK;
+        const SAMPLE_BYTES:usize=64*1024*1024;
+        let half_chunks = SAMPLE_BYTES / 2 / CHUNK;
         let measure_answer = Arc::new(AtomicBool::new(false));
         let answer_marker = measure_answer.clone();
         let chunk_marker = mark_upload_chunk_write(&db);
@@ -861,7 +862,7 @@ mod tests {
             false
         }));
         let writer = Writer::start(db, None)?;
-        let pgn = Arc::new("e".repeat(MAX_PGN));
+        let pgn = Arc::new("e".repeat(SAMPLE_BYTES));
         let identity = UploadIdentity::new(
             dataset.clone(),
             "aaaaaaaa-0000-4000-8000-000000000005".into(),
@@ -892,7 +893,7 @@ mod tests {
             [&key],
             |row| row.get(0),
         )?;
-        assert_eq!(progress, MAX_PGN / 2);
+        assert_eq!(progress, SAMPLE_BYTES / 2);
         assert!(identity.receipt(&reader)?.is_none());
 
         let started_stage = Instant::now();

@@ -10,8 +10,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-const LINE_LIMIT: usize = 100;
-pub(crate) const PLY_LIMIT: usize = 200;
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -196,14 +194,14 @@ pub struct Line {
     pub replaces: bool,
 }
 
-fn lines(db: &Connection, id: &str) -> Result<Vec<Line>> {
+fn lines(db: &Connection, id: &str, stopped: &dyn Fn() -> bool) -> Result<Vec<Line>> {
     let mut query = db.prepare(
-        "SELECT route,start_at,replaces FROM opening_variant_line WHERE variant=?1 AND archived=0 ORDER BY id LIMIT ?2",
+        "SELECT route,start_at,replaces FROM opening_variant_line WHERE variant=?1 AND archived=0 AND first_epoch<=(SELECT published_epoch FROM opening_variant WHERE id=?1) AND (last_epoch IS NULL OR last_epoch>(SELECT published_epoch FROM opening_variant WHERE id=?1)) ORDER BY id",
     )?;
-    let mut rows = query.query((id, LINE_LIMIT + 1))?;
+    let mut rows = query.query([id])?;
     let mut lines = Vec::new();
     while let Some(row) = rows.next()? {
-        ensure!(lines.len() < LINE_LIMIT, "Variant exceeds its line limit.");
+        ensure!(!stopped(), crate::optional_read::Unavailable);
         lines.push(Line {
             route: serde_json::from_str(row.get_ref(0)?.as_str()?)?,
             start_at: row.get(1)?,
@@ -240,7 +238,7 @@ fn explicit_replies(color: &str, lines: &[Line]) -> Result<BTreeMap<String, Repl
     let mut anchors = BTreeMap::new();
     for line in lines {
         ensure!(
-            line.start_at < line.route.moves.len() && line.route.moves.len() <= PLY_LIMIT,
+            line.start_at < line.route.moves.len(),
             "Supply an alternate move or continuation of at most 200 plies."
         );
         if line.replaces {
@@ -326,7 +324,7 @@ pub fn resolve(
     // Resolution may encounter an unrelated saved replacement. The caller
     // owns disclosure of the requested route, not those private diagnostics.
     (|| -> Result<Book> {
-        let local_lines = lines(db, variant)?;
+        let local_lines = lines(db, variant, stopped)?;
         let anchors = explicit_replies(color, &local_lines)?;
         resolve_lines(db, base, color, &local_lines, &anchors, stopped, None)
     })().map_err(|_| crate::optional_read::Unavailable.into())
@@ -343,7 +341,7 @@ pub(crate) fn resolve_scoped_gap(
 ) -> Result<Book> {
     (|| -> Result<Book> {
         basis(db, base, color, variant)?;
-        let local = lines(db, variant)?;
+        let local = lines(db, variant, stopped)?;
         let budget = BranchCaptureBudget::new();
         budget.scopes(1)?;
         for line in &local {
@@ -360,7 +358,9 @@ pub(crate) fn has_local_coverage_address(db: &Connection, variant: &str, positio
     let (examined, present): (usize, bool) = db.query_row(
         "WITH candidates AS MATERIALIZED (
              SELECT line FROM opening_variant_position WHERE (variant,position)=(?1,?2)
-             ORDER BY line LIMIT ?3
+             AND first_epoch<=(SELECT published_epoch FROM opening_variant WHERE id=?1)
+             AND (last_epoch IS NULL OR last_epoch>(SELECT published_epoch FROM opening_variant WHERE id=?1))
+             ORDER BY first_epoch,line LIMIT ?3
          )
          SELECT count(*), coalesce(max(l.archived=0),0)
          FROM candidates p CROSS JOIN opening_variant_line l ON l.variant=?1 AND l.id=p.line",
@@ -370,8 +370,8 @@ pub(crate) fn has_local_coverage_address(db: &Connection, variant: &str, positio
     Ok(present)
 }
 
-fn local_reply_addresses(line: &Line, color: &str) -> Result<BTreeSet<String>> {
-    ensure!(line.route.moves.len() <= PLY_LIMIT && line.start_at < line.route.moves.len(),
+pub(crate) fn local_reply_addresses(line: &Line, color: &str) -> Result<BTreeSet<String>> {
+    ensure!(line.start_at < line.route.moves.len(),
         "Invalid saved variant route");
     let mut positions = BTreeSet::new();
     walk(&line.route, |board, movement, ply| {
@@ -384,7 +384,7 @@ fn local_reply_addresses(line: &Line, color: &str) -> Result<BTreeSet<String>> {
 }
 
 fn index_local_replies(db: &Connection, id: &str, variant: &str, positions: BTreeSet<String>) -> Result<()> {
-    let mut insert = db.prepare_cached("INSERT OR IGNORE INTO opening_variant_position VALUES(?1,?2,?3)")?;
+    let mut insert = db.prepare_cached("INSERT OR IGNORE INTO opening_variant_position(variant,position,line) VALUES(?1,?2,?3)")?;
     for position in positions {
         insert.execute((variant, position, id))?;
     }
@@ -567,7 +567,7 @@ fn resolve_lines(
 }
 
 fn limit_to_reply(route: &mut chess::Route, ply: usize) -> Result<()> {
-    ensure!(ply < PLY_LIMIT && ply < route.moves.len(), "Variant replacement is incomplete.");
+    ensure!(ply < route.moves.len(), "Variant replacement is incomplete.");
     route.moves.truncate(ply + 1);
     Ok(())
 }
@@ -589,7 +589,7 @@ pub(crate) fn replacement_page(
 ) -> Result<(Vec<Replacement>, bool)> {
     let mut replacements = BTreeMap::new();
     let mut hidden = false;
-    for mut line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+    for mut line in lines(db, variant, stopped)?.into_iter().filter(|line| line.replaces) {
         let check = || {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             Ok(())
@@ -684,7 +684,7 @@ fn visit_book_rows(
         let id = row.get_ref(0)?.as_str()?;
         let base = row.get_ref(1)?.as_str()?;
         let color = row.get_ref(2)?.as_str()?;
-        let local = lines(db, id)?;
+        let local = lines(db, id, stopped)?;
         for line in &local {
             budget.plies(line.route.moves.len())?;
         }
@@ -865,7 +865,7 @@ pub(crate) fn visit_study_overrides(
     budget.scopes(variants.len())?;
     for variant in variants {
         ensure!(!stopped(), "Opening branch preparation expired");
-        let variant_lines = lines(db, &variant)?;
+        let variant_lines = lines(db, &variant, stopped)?;
         for line in variant_lines.iter().filter(|line| line.replaces) {
             budget.plies(line.start_at)?;
         }
@@ -919,7 +919,7 @@ pub fn removal(
         Ok(())
     };
     let mut moves = BTreeMap::new();
-    for mut line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+    for mut line in lines(db, variant, stopped)?.into_iter().filter(|line| line.replaces) {
         check()?;
         limit_to_reply(&mut line.route, line.start_at)?;
         let board = chess::board_at(&line.route, line.start_at)?;
@@ -932,16 +932,15 @@ pub fn removal(
     }
 
     let mut query = db.prepare(
-        "SELECT id,route,start_at FROM opening_variant_line WHERE variant=?1 AND archived=0 LIMIT ?2"
+        "SELECT id,route,start_at FROM opening_variant_line WHERE variant=?1 AND archived=0 AND first_epoch<=(SELECT published_epoch FROM opening_variant WHERE id=?1) AND (last_epoch IS NULL OR last_epoch>(SELECT published_epoch FROM opening_variant WHERE id=?1))"
     )?;
-    let mut rows = query.query((variant, LINE_LIMIT + 1))?;
+    let mut rows = query.query([variant])?;
     let mut removed = Vec::new();
-    for count in 0..=LINE_LIMIT {
+    loop {
         check()?;
         let Some(row) = rows.next()? else {
             break;
         };
-        ensure!(count < LINE_LIMIT, "Variant exceeds its line limit.");
         let mut route: chess::Route = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
         let start_at: usize = row.get(2)?;
         limit_to_reply(&mut route, start_at)?;
@@ -966,10 +965,11 @@ pub fn removal(
     Ok(removed)
 }
 
+#[cfg(test)]
 pub fn archive_lines(db: &Connection, variant: &str, selected: &[String]) -> Result<()> {
     let changed = db.execute(
         "UPDATE opening_variant_line SET archived=1 WHERE variant=?1 AND archived=0
-         AND id IN (SELECT value FROM json_each(?2))",
+         AND first_epoch<=(SELECT published_epoch FROM opening_variant WHERE id=?1) AND (last_epoch IS NULL OR last_epoch>(SELECT published_epoch FROM opening_variant WHERE id=?1)) AND id IN (SELECT value FROM json_each(?2))",
         (variant, serde_json::to_string(selected)?),
     )?;
     ensure!(changed == selected.len(), catalog::Stale);
@@ -1001,8 +1001,7 @@ pub(crate) fn prepare_lines(
     require_inherited_tail: bool,
     stopped: &dyn Fn() -> bool,
 ) -> Result<(Vec<Line>, bool)> {
-    let mut current = lines(db, variant)?;
-    ensure!(current.len() + incoming.len() <= LINE_LIMIT, "Variant reaches its line limit.");
+    let mut current = lines(db, variant, stopped)?;
     current.extend(incoming.iter().cloned());
     let anchors = explicit_replies(color, &current)?;
     let book = resolve_lines(db, base, color, &current, &anchors, stopped, None)?;
@@ -1032,16 +1031,16 @@ pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
     insert_line_bounded(db, variant, line, catalog::ONLINE_WRITE_LIMIT)
 }
 
+pub(crate) fn variant_line_id(line: &Line, encoded: &str) -> String {
+    chess::id(&["variant-line-v1", encoded, &line.start_at.to_string(), &line.replaces.to_string()])
+}
+
+#[cfg(test)]
 pub(crate) fn insert_line_bounded(db: &Connection, variant: &str, line: &Line, budget: usize) -> Result<()> {
     let color: String = db.query_row("SELECT color FROM opening_variant WHERE id=?1", [variant], |row| row.get(0))?;
     let positions = local_reply_addresses(line, &color)?;
     let encoded = serde_json::to_string(&line.route)?;
-    let id = chess::id(&[
-        "variant-line-v1",
-        &encoded,
-        &line.start_at.to_string(),
-        &line.replaces.to_string(),
-    ]);
+    let id = variant_line_id(line, &encoded);
     let archived: Option<bool> = db.query_row(
         "SELECT archived FROM opening_variant_line WHERE variant=?1 AND id=?2",
         (variant, &id), |row| row.get(0),

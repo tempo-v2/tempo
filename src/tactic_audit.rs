@@ -100,7 +100,7 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
             || tactic_capture::requires_publication(&tx, &row.catalog.id)?;
         row.decisions = decisions
             .query_map(
-                rusqlite::params![row.catalog.id, tactic_import::MAX_PGN, PROVENANCE_LIMIT + 1],
+                rusqlite::params![row.catalog.id, 1024 * 1024, PROVENANCE_LIMIT + 1],
                 |row| {
                     Ok((
                         row.get_ref(0)?.as_str().ok().map(str::to_owned),

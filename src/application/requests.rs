@@ -58,13 +58,13 @@ impl SaveOpening {
     ) -> Result<(catalog::OpeningPlan, Vec<catalog::OpeningPlan>, Vec<String>)> {
         let (plan, mut positions) = catalog::prepare_opening_save_until(&self.opening, stopped)?;
         let mut variations = Vec::new();
-        ensure!(self.variations.len() <= 1024, "Too many imported branches.");
         for route in &self.variations {
             ensure!(!stopped(), "Opening preparation expired.");
             ensure!(
-                route.fen == self.opening.route.fen
-                    && route.moves.get(..self.opening.start_at)
-                        == self.opening.route.moves.get(..self.opening.start_at),
+                (self.opening.start_at == 0 && self.source_opening.is_none())
+                    || (route.fen == self.opening.route.fen
+                        && route.moves.get(..self.opening.start_at)
+                            == self.opening.route.moves.get(..self.opening.start_at)),
                 "Every branch must share the selected opening lead-in."
             );
             let branch = catalog::OpeningInput {

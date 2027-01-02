@@ -143,7 +143,6 @@ pub(super) fn capture(
             && !repertoire.is_empty()
             && repertoire.len() <= 128
             && matches!(color.as_str(), "white" | "black")
-            && moves.len() <= chess::MAX_PLIES
             && after.as_ref().is_none_or(|cursor| cursor.len() <= 1024)
             && previous.as_ref().is_none_or(|choice| {
                 !choice.line.is_empty() && choice.line.len() <= 128
@@ -221,8 +220,7 @@ pub(super) fn capture(
         // the move payload so the next page alone hydrates a deferred line.
         let plies = opening_edges::count(db, repertoire, color, &line)?
             .checked_sub(1).ok_or(Unavailable)?;
-        ensure!(plies <= chess::MAX_PLIES, Unavailable);
-        if plies > remaining {
+        if index > 0 && plies > remaining {
             return Ok(Ok(Page {
                 previous: previous.clone(),
                 candidates,
@@ -232,7 +230,7 @@ pub(super) fn capture(
         let (fen, path) =
             drill_routes::exact_path(db, repertoire, color, &line)?.ok_or(Unavailable)?;
         ensure!(path.len() == plies, Unavailable);
-        remaining -= plies;
+        remaining = remaining.saturating_sub(plies);
         let route = chess::Route { fen, moves: path };
         // An index/payload disagreement must never leak an answer or cursor.
         ensure!(

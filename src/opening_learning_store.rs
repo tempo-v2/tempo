@@ -1,17 +1,21 @@
 //! Addressed Learning facts for opening practice and assessment.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::HashSet;
 
 pub(crate) fn introduced(db: &Connection, cards: &[&str]) -> Result<HashSet<String>> {
-    ensure!(cards.len() <= crate::chess::MAX_PLIES / 2 + 1, "Opening introduction address limit");
     let mut stmt = db.prepare_cached(
         "SELECT l.card_id FROM json_each(?1) addressed
          CROSS JOIN learning l ON l.card_id=addressed.value",
     )?;
-    let rows = stmt.query_map([serde_json::to_string(cards)?], |row| row.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut introduced = HashSet::new();
+    for chunk in cards.chunks(512) {
+        for card in stmt.query_map([serde_json::to_string(chunk)?], |row| row.get::<_, String>(0))? {
+            introduced.insert(card?);
+        }
+    }
+    Ok(introduced)
 }
 
 pub(crate) fn is_introduced(db: &Connection, card: &str) -> Result<bool> {

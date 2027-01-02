@@ -13,10 +13,6 @@ pub(crate) fn prepare(route: &chess::Route, stopped: &dyn Fn() -> bool) -> Resul
     if route.fen != chess::fen(&board) {
         return Ok(vec![]);
     }
-    ensure!(
-        route.moves.len() <= chess::MAX_PLIES,
-        "Oversized published route"
-    );
     let mut edges = Vec::with_capacity(route.moves.len() + 1);
     for movement in &route.moves {
         ensure!(!stopped(), "Opening index preparation expired");

@@ -180,23 +180,9 @@ pub(crate) fn apply_repertoire_rename(
     Ok(result)
 }
 
-command!(
-    save_opening,
-    OpeningSave,
-    catalog::SavedOpening,
-    |db, input| {
-        super::opening_authoring::apply_in_destination(
-            db,
-            &input.plan,
-            &input.variations,
-            input.destination.as_ref(),
-            input.source.as_deref(),
-            input.dataset.as_deref(),
-            input.identity.as_ref(),
-            Some(&input.positions),
-        )
-    }
-);
+pub(crate) fn save_opening(writer: Writer) -> super::opening_authoring::Publisher {
+    super::opening_authoring::Publisher(writer)
+}
 
 #[derive(Clone)]
 pub(crate) struct OpeningMissPreparation(PathBuf);

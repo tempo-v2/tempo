@@ -81,7 +81,7 @@ impl DatedMainlines {
             }
             let learner = color(&game.color)?;
             let ir: Vec<u8> = mainline
-                .query_row((game.ordinal, Mainline::MAX_ENCODED_BYTES), |row| {
+                .query_row((game.ordinal, budget.remaining), |row| {
                     row.get(0)
                 })?;
             budget.remaining = budget

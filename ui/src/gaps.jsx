@@ -1752,7 +1752,7 @@ function DatasetGaps({
           {pendingSave
             ? <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>
             : hasReplacements
-              ? <button disabled={blocked || !!trim || !replacement || replacement.over_budget || confirming}
+              ? <button disabled={blocked || !!trim || !replacement || confirming}
                   onClick={() => setConfirmation(replacement.command)}>Review repertoire changes</button>
               : <button disabled={blocked || !!trim || !currentPreview || conflicts.length > 0 ||
                     currentPreview.responses.some(reply => reply.status === "conflict")}
@@ -1809,7 +1809,6 @@ function DatasetGaps({
         {replacement && <section className={confirming ? "gap-confirmation" : undefined} aria-label="Saved line changes">
           <h4>{confirming ? "Confirm changes to your saved repertoire" : "Affected saved lines"}</h4>
           {replacement.impact.length ? <ReplacementImpact key={replacement.command} impact={replacement.impact} /> : <p>The saved reply will change at the selected position.</p>}
-          {replacement.over_budget && <p>This change is too large to save at once. Split the PGN and preview again.</p>}
           {confirming && <div className="controls">
             <button disabled={blocked} onClick={() => setConfirmation(null)}>Cancel</button>
             <button disabled={blocked} onClick={() => save({

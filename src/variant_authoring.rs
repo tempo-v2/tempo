@@ -1,10 +1,11 @@
 //! Application workflow for previewing and saving variant and shared gap edits.
+mod publication;
 use crate::http_result::ApiError;
 use crate::{
     catalog, chess,
     db::interactive::opening_authoring,
     opening_variants::{
-        self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line_bounded,
+        self, Basis, DatasetChanged, Line, Scope, UnownedScope, basis,
         prepare_lines, resolve,
     },
     optional_read::{self, Reader, Unavailable},
@@ -215,18 +216,10 @@ fn prepare_edit(
             priority: None,
         });
     }
-    ensure!(
-        draft.pgn.len() <= 16_384,
-        "Enter one continuation up to 16 KiB."
-    );
     let game = chess::parse_gap_pgn(&draft.pgn)?;
     let mut routes = vec![game.main];
     routes.extend(game.variations);
     let route = &routes[0];
-    ensure!(
-        route.moves.len() <= PLY_LIMIT,
-        "Enter a legal continuation after the selected position."
-    );
     disclosure.route(route, stopped)?;
     let mut priority = None;
     let mut scoped_gap = None;
@@ -323,7 +316,7 @@ fn prepare_edit(
     }
     for mut route in routes {
         ensure!(!stopped(), "Variant preparation expired.");
-        ensure!(route.moves.len() > start_at && route.moves.len() <= PLY_LIMIT
+        ensure!(route.moves.len() > start_at
             && route.fen == prefix.fen && route.moves.get(..start_at) == Some(prefix.moves.as_slice()),
             "Every imported branch must continue the recorded lead-in.");
         disclosure.route(&route, stopped)?;
@@ -372,7 +365,6 @@ fn prepare_edit(
         }
     }
     let (mutation, shared_reentry, destination) = if local.is_empty() {
-        ensure!(proposed.len() <= 16, "Save up to 16 learner replies at a time.");
         (Mutation::WriteBase(shared), false, "base".to_owned())
     } else {
         ensure!(shared.is_empty(), "Review the shared and variant continuations separately.");
@@ -633,7 +625,6 @@ fn discard_identity(input: &Save) -> Result<String> {
         input.command.len() == 64 && input.command.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid variant save identity."
     );
-    ensure!(input.draft.pgn.len() <= 16_384, "Enter one continuation up to 16 KiB.");
     ensure!(
         serde_json::to_vec(&input.draft.address)?.len() <= 4096,
         "Invalid variant save address."
@@ -660,23 +651,71 @@ pub async fn save(
     let draft_id = draft_identity(&input.draft).map_err(ApiError)?;
     let preparing_draft = draft_id.clone();
     let address = input.draft.address.clone();
+    enum Delivery { Ready(PreparedSave), Local(publication::Batch) }
     let prepared =
         crate::optional_read::read_value(Reader::VariantSave, database, move |db, stopped| {
-            prepare_save(db, &input, &preparing_draft, stopped)
+            match prepare_save(db,&input,&preparing_draft,stopped)? {
+                PreparedSave::Pending(edit) if matches!(edit.mutation,Mutation::WriteVariant(_)|Mutation::ArchiveVariant(_)) =>
+                    Ok(Delivery::Local(publication::Batch::new(edit,preparing_draft,input.draft.address,stopped)?)),
+                other => Ok(Delivery::Ready(other)),
+            }
         })
         .await
         .map_err(ApiError)?;
-    let edit = match prepared {
-        PreparedSave::Settled(reply) => return Ok(axum::Json(reply)),
-        PreparedSave::Pending(edit) => edit,
+    let mut edit = match prepared {
+        Delivery::Ready(PreparedSave::Settled(reply)) => return Ok(axum::Json(reply)),
+        Delivery::Ready(PreparedSave::Pending(edit)) => edit,
+        Delivery::Local(batch) => return publication::publish(writer,batch).await.map(axum::Json).map_err(ApiError),
     };
-    writer
-        .foreground(move |db| commit_save(db, edit, &draft_id, address))
-        .await
-        .map(axum::Json)
-        .map_err(ApiError)
+    if let Mutation::WriteBase(plans)=&mut edit.mutation {
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        let pending=opening_authoring::Publisher(writer.clone()).stage_shared(
+            edit.dataset.clone(),edit.base.clone(),std::mem::take(plans),
+            edit.addressed_positions.iter().cloned().collect(),None,deadline,
+        ).await.map_err(ApiError)?;
+        return writer.foreground_until(deadline,move|db|{
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(prior)=check_save(&tx,&edit,&draft_id)?{return Ok(prior);}
+            let before=tx.total_changes();
+            pending.publish(&tx)?;
+            let reply=record_save(&tx,&edit,&draft_id,&address)?;
+            catalog::check_opening_write_budget(&tx,before)?;
+            tx.commit()?;
+            Ok(reply)
+        }).await.map(axum::Json).map_err(ApiError);
+    }
+    unreachable!("local publications were prepared in the read worker")
 }
 
+fn check_save(tx:&Connection,edit:&Edit,draft_id:&str)->Result<Option<serde_json::Value>> {
+    ensure!(crate::db::dataset(tx)? == edit.dataset, DatasetChanged);
+    if let Some(prior) = settled_save(tx, &edit.dataset, &edit.command, draft_id)? {
+        return Ok(Some(prior));
+    }
+    if let Some((basis, incomplete_proof)) = &edit.priority {
+        basis.recheck(tx)?;
+        crate::coverage::priority::check_destination(tx, &edit.base, &edit.color)?;
+        ensure!(!incomplete_proof || withheld_opening_positions(tx)?.is_empty(), OpeningAnswerWithheld);
+    }
+    check_disclosure(tx, &edit.addressed_positions)?;
+    ensure!(
+        basis(tx, &edit.base, &edit.color, &edit.variant)? == edit.basis,
+        catalog::Stale
+    );
+    Ok(None)
+}
+
+fn record_save(tx:&Connection,edit:&Edit,draft_id:&str,address:&Address)->Result<serde_json::Value>{
+    let reply = serde_json::json!({
+        "command":edit.command, "destination":edit.destination, "draft":draft_id,
+        "dataset":edit.dataset, "address":address,
+    });
+    crate::opening_replacement::record_receipt(tx, &edit.command, &reply)?;
+    Ok(reply)
+}
+
+// Controlled negative for the former inline transaction and stale-authority probes.
+#[cfg(test)]
 fn commit_save(
     db: &mut Connection,
     edit: Edit,
@@ -684,42 +723,25 @@ fn commit_save(
     address: Address,
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure!(crate::db::dataset(&tx)? == edit.dataset, DatasetChanged);
-    if let Some(prior) = settled_save(&tx, &edit.dataset, &edit.command, draft_id)? {
-        return Ok(prior);
-    }
-    if let Some((basis, incomplete_proof)) = &edit.priority {
-        basis.recheck(&tx)?;
-        crate::coverage::priority::check_destination(&tx, &edit.base, &edit.color)?;
-        ensure!(!incomplete_proof || withheld_opening_positions(&tx)?.is_empty(), OpeningAnswerWithheld);
-    }
-    check_disclosure(&tx, &edit.addressed_positions)?;
-    ensure!(
-        basis(&tx, &edit.base, &edit.color, &edit.variant)? == edit.basis,
-        catalog::Stale
-    );
+    if let Some(prior)=check_save(&tx,&edit,draft_id)?{return Ok(prior);}
     let before = tx.total_changes();
     // Reserve the command receipt and share one budget across every branch.
     let remaining = || catalog::ONLINE_WRITE_LIMIT.saturating_sub(1 + (tx.total_changes() - before) as usize);
-    match edit.mutation {
+    match &edit.mutation {
         Mutation::WriteBase(plans) => {
             for plan in plans {
                 opening_authoring::apply_line(&tx, &plan, Some(&edit.base), Some(remaining()))?;
             }
         }
         Mutation::WriteVariant(lines) => {
-            for line in lines { insert_line_bounded(&tx, &edit.variant, &line, remaining())?; }
+            for line in lines { opening_variants::insert_line_bounded(&tx, &edit.variant, &line, remaining())?; }
         }
         Mutation::ArchiveVariant(lines) => {
             ensure!(lines.len() + 3 <= remaining(), catalog::OverBudget);
             opening_variants::archive_lines(&tx, &edit.variant, &lines)?
         }
     }
-    let reply = serde_json::json!({
-        "command":edit.command, "destination":edit.destination, "draft":draft_id,
-        "dataset":edit.dataset, "address":address,
-    });
-    crate::opening_replacement::record_receipt(&tx, &edit.command, &reply)?;
+    let reply=record_save(&tx,&edit,draft_id,&address)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
     Ok(reply)

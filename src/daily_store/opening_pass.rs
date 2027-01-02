@@ -305,9 +305,6 @@ pub(super) async fn prepare_one(
                 recent = Some(opening_retry::recent(db)?);
             }
             let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else { continue };
-            if route.moves.len() > chess::MAX_PLIES {
-                continue;
-            }
             let Ok(mut board) = chess::position(&route.fen) else { continue };
             let mut target = None;
             for (ply, token) in route.moves.iter().enumerate() {
@@ -488,7 +485,7 @@ pub(super) async fn alternate_routes<'a>(
             if route.moves.len() % 2 == first_learner {
                 route.moves.pop();
             }
-            if route.moves.is_empty() || route.moves.len() > chess::MAX_PLIES {
+            if route.moves.is_empty() {
                 continue;
             }
             let prepared = study_content::prepare(

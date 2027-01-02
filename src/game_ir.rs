@@ -1,5 +1,5 @@
 //! Chess-validated, provider-neutral mainline. The format is local to Games storage.
-use crate::chess::{self, MAX_PLIES, Route};
+use crate::chess::{self, Route};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 
@@ -16,10 +16,7 @@ pub struct Mainline {
 
 impl Mainline {
     pub fn validate(route: &Route) -> Result<Self> {
-        ensure!(
-            !route.moves.is_empty() && route.moves.len() <= MAX_PLIES,
-            "invalid game length"
-        );
+        ensure!(!route.moves.is_empty(), "invalid game length");
         let mut board = chess::position(&route.fen)?;
         let start = chess::fen(&board);
         let mut moves = Vec::with_capacity(route.moves.len());
@@ -36,8 +33,6 @@ impl Mainline {
         }
         Ok(Self { start, moves })
     }
-
-    pub(crate) const MAX_ENCODED_BYTES: usize = HEADER + MAX_FEN + 2 * MAX_PLIES;
 
     pub(crate) fn has_move(&self, ply: usize) -> bool {
         ply < self.moves.len()
@@ -70,9 +65,10 @@ impl Mainline {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(HEADER + self.start.len() + 2 * self.moves.len());
-        bytes.push(VERSION);
+        let count = u16::try_from(self.moves.len());
+        bytes.push(if count.is_ok() { VERSION } else { 2 });
         bytes.extend((self.start.len() as u16).to_le_bytes());
-        bytes.extend((self.moves.len() as u16).to_le_bytes());
+        bytes.extend(count.unwrap_or(0).to_le_bytes());
         bytes.extend(self.start.as_bytes());
         bytes.extend(self.moves.iter().flat_map(|code| code.to_le_bytes()));
         bytes
@@ -80,15 +76,18 @@ impl Mainline {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            bytes.len() >= HEADER && bytes[0] == VERSION,
+            bytes.len() >= HEADER && matches!(bytes[0], VERSION | 2),
             "unsupported archived game format"
         );
         let fen_len = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
-        let plies = usize::from(u16::from_le_bytes([bytes[3], bytes[4]]));
+        let mut plies = usize::from(u16::from_le_bytes([bytes[3], bytes[4]]));
+        if bytes[0] == 2 {
+            ensure!(plies == 0, "invalid extended game header");
+            plies = bytes.len().saturating_sub(HEADER + fen_len) / 2;
+            ensure!(plies > u16::MAX as usize, "noncanonical extended game");
+        }
         ensure!(
-            fen_len <= MAX_FEN
-                && (1..=MAX_PLIES).contains(&plies)
-                && bytes.len() == HEADER + fen_len + 2 * plies,
+            fen_len <= MAX_FEN && plies > 0 && bytes.len() == HEADER + fen_len + 2 * plies,
             "invalid archived game payload"
         );
         let start = std::str::from_utf8(&bytes[HEADER..HEADER + fen_len])?.to_owned();
@@ -116,6 +115,18 @@ impl Mainline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_game_round_trip() -> Result<()> {
+        let game = Mainline {
+            start: chess::fen(&chess::position("")?),
+            moves: vec![1; 65536],
+        };
+        let encoded = game.encode();
+        assert_eq!(Mainline::decode(&encoded)?, game);
+        assert!(Mainline::decode(&encoded[..encoded.len() - 1]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn orthodox_special_moves_round_trip() -> Result<()> {

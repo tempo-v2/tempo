@@ -255,7 +255,7 @@ fn prepare_lichess(
         "Lichess returned a different puzzle."
     );
     ensure!(
-        !puzzle.solution.is_empty() && puzzle.solution.len() <= chess::MAX_PLIES,
+        !puzzle.solution.is_empty(),
         "Invalid Lichess solution length."
     );
     let game = chess::parse_pgn(&reply.game.pgn, false, 1)?.remove(0)?;

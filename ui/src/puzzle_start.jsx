@@ -5,11 +5,10 @@ import { ChessBoard } from "./board.jsx";
 // Explicit single-game authoring only. The capture service still validates
 // the selected PGN and owns the actual solver start and verification.
 export function gameStarts(pgn) {
-  if (new Blob([pgn]).size > 8192 || /[()]/.test(pgn))
-    throw new Error("Use one main line without variations, up to 8 KiB.");
+  if (/[()]/.test(pgn))
+    throw new Error("Use one main line without variations.");
   const game = new Chess();
   game.loadPgn(pgn);
-  if (game.history().length > 256) throw new Error("Choose a shorter game (up to 256 half-moves).");
   const moves = game.history({ verbose: true });
   if (!moves.length) throw new Error("Include the solution moves.");
   return moves;
