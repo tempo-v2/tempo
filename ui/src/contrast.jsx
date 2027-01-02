@@ -48,33 +48,40 @@ function differences(boards) {
     .map(orig => ({ orig, brush: arrowBrush.teaching }));
 }
 
-function Position({ look, pair, side, held, locked, submit, highlights }) {
+function Position({ look, pair, side, preview, held, locked, submit, highlights }) {
   const board = pair.boards[side];
-  const other = pair.boards[1 - side];
   const blind = pair.phase === "prompt";
   const correcting = !blind && !board.correct && !board.corrected;
   const identity = pair.id + "/" + side;
   const outcome = blind ? null : board.correct ? "correct" : board.corrected ? "corrected" : "wrong";
   const cue = useLearningFeedback(outcome && identity + "/" + outcome, outcome, held);
   const game = new Chess(board.fen);
-  const pendingMove = blind && board.played;
-  if (pendingMove) play(game, pendingMove);
+  const displayMove = blind ? board.played : board.corrected || (correcting && preview)
+    ? board.answer : null;
+  if (displayMove) play(game, displayMove);
   const played = board.played && play(new Chess(board.fen), board.played).san;
-  const borrowed = !blind && !board.correct && board.played === other.answer;
   return <article aria-label={"Position " + label(side)}>
     <h3>Position {label(side)} <span>{blind ? played ? played + " · Locked" : "Your move" : board.surrendered ? "Given up" : "You played " + played}</span></h3>
     <ChessBoard look={look} game={game} identity={identity} orientation={pair.color} learnerColor={pair.color}
-      legal={correcting ? [board.answer] : blind && !pendingMove ? board.legal : []}
-      locked={held || locked || cue.waiting || (blind ? Boolean(pendingMove) : !correcting)}
-      onMove={move => submit({ side, movement: move })} lastMove={moveSquares(pendingMove)}
+      legal={correcting ? [board.answer] : blind && !displayMove ? board.legal : []}
+      locked={held || locked || cue.waiting || (blind ? Boolean(displayMove) : !correcting)}
+      onMove={move => submit({ side, movement: move })} lastMove={moveSquares(displayMove)}
       feedbackOverlay={cue.overlay} shapes={blind ? [] : [...highlights, ...moveShapes(board.answer)]} />
-    {!blind && <>
+  </article>;
+}
+
+function PositionFeedback({ pair, side }) {
+  const board = pair.boards[side];
+  const other = pair.boards[1 - side];
+  const correcting = !board.correct && !board.corrected;
+  const borrowed = !board.correct && board.played === other.answer;
+  return <article>
+      <strong>Position {label(side)}</strong>
       <ExerciseFeedback fen={board.fen} answers={[board.answer]} guide={correcting}
         rating={board.correct ? "Correct" : board.corrected ? "Corrected" : "Incorrect"} />
-      {borrowed ? <p>{played} is your reply in position {label(1 - side)}.</p> :
+      {borrowed ? <p>{play(new Chess(board.fen), board.played).san} is your reply in position {label(1 - side)}.</p> :
         board.confused && <p>You previously played {play(new Chess(board.fen), other.answer).san} here,
           the reply in position {label(1 - side)}.</p>}
-    </>}
   </article>;
 }
 
@@ -90,7 +97,8 @@ export function ContrastExercise({ analysisControls, view, held = false, conceal
   const { dataset, contrast: pair } = view;
   const look = usePracticeLook(["comparison", dataset, pair.practice, pair.id]);
   const key = "tempo.contrast." + dataset + (pair.practice ? ".practice" : ".study");
-  const [pending, setPending] = useState(false);
+  const [commandInFlight, setCommandInFlight] = useState(null);
+  const pending = Boolean(commandInFlight);
   const [failure, setFailure] = useState(null);
   const active = useRef(false);
   const sending = useRef(false);
@@ -102,7 +110,7 @@ export function ContrastExercise({ analysisControls, view, held = false, conceal
   async function send(command) {
     if (sending.current || held) return;
     sending.current = true;
-    setPending(true);
+    setCommandInFlight(command);
     setFailure(null);
     try {
       sessionStorage.setItem(key, JSON.stringify(command));
@@ -120,7 +128,7 @@ export function ContrastExercise({ analysisControls, view, held = false, conceal
       if (active.current) setFailure({ command, error });
     } finally {
       sending.current = false;
-      if (active.current) setPending(false);
+      if (active.current) setCommandInFlight(null);
     }
   }
   useEffect(() => {
@@ -151,25 +159,30 @@ export function ContrastExercise({ analysisControls, view, held = false, conceal
     </section>;
   }
   return <section className="contrast" aria-label="Contrast training">
-    <h2>{blind ? "What would you play in each position?" :
+    <h2>{blind ? "Play both positions" :
       pair.passed ? "Both moves correct" : pair.phase === "correction" ? "Play the corrections" : "Corrections complete"}</h2>
     <p>{blind ? (pair.color === "white" ? "White" : "Black") + " to move. Answer in either order." :
-      "Gold marks different squares. Green shows your repertoire replies."}</p>
+      "Gold marks differences. Green shows your replies."}</p>
     {failure && <p role="alert">{failure.error.message}{" "}
       {failure.command && ![400, 404, 409, 422].includes(failure.error.status)
         ? <button disabled={held} onClick={() => send(failure.command)}>Retry comparison</button>
         : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
     {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
+    <div className="contrast-positions">
+      {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
+        preview={commandInFlight?.id === pair.id && commandInFlight.revision === pair.revision &&
+          commandInFlight.side === side && commandInFlight.movement === pair.boards[side].answer}
+        locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
+    </div>
     {blind && pair.practice && <button disabled={held || pending || Boolean(failure)}
       onClick={() => {
         if (window.confirm("Give up? This counts as a miss for this pair. Play the corrections to continue.")) submit({ surrender: true });
       }}>Give up</button>}
-    <div className="contrast-positions">
-      {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
-        locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
-    </div>
     {pair.phase === "complete" && !pair.passed && <button disabled={held || pending || Boolean(failure)}
       onClick={() => submit({ finish: true })}>Continue</button>}
+    {!blind && <div className="contrast-results">
+      {[0, 1].map(side => <PositionFeedback key={side} pair={pair} side={side} />)}
+    </div>}
     {onLeave && <button disabled={pending || Boolean(failure && !failure.error.code)} onClick={onLeave}>Back to comparison</button>}
   </section>;
 }

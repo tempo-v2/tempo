@@ -417,6 +417,12 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     }
     await until(() => pair.phase === "complete", "pair complete");
     await act(() => new Promise(resolve => setTimeout(resolve, pair.passed ? 1000 : 1600)));
+    for (const [i, b] of boards.entries()) if (b.corrected) {
+      const expected = new Chess(b.fen);
+      expected.move(b.answer);
+      assert.equal(board(i).getAttribute("data-fen"), expected.fen(), "retain correction");
+    }
+    assert.equal(document.querySelector(".contrast-positions .feedback"), null);
     assert.equal(finished, false, "both verdicts stay visible during feedback");
     assert.equal(next, 0);
     assert.deepEqual([...document.querySelectorAll(".contrast .feedback p")].map(p => p.textContent),
