@@ -326,6 +326,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     const render = (key, overlayOpen = false) => act(async () => root.render(createElement(Notifications, null,
       manual ? createElement(RepertoireConsistency, { key, overlayOpen }) :
         createElement(Study, { key, overlayOpen, sounds: { play() {}, cancel() {} }, playbackDelayMs: 0 }))));
+    if (mask === 1) saved.set("tempo.study.lastAnalysis", JSON.stringify({ dataset, kind: "tactic", id: 19 }));
     await render("initial" + mask);
     if (manual) {
       const option = document.querySelector('#repertoire-review-choice option[value="italian/white"]');
@@ -364,6 +365,11 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     const issuedLook = look(0);
     assert.ok(issuedLook.every(Boolean));
     assert.deepEqual(look(1), issuedLook);
+    if (mask === 1) {
+      assert.equal(document.querySelectorAll(".contrast .study-analysis-actions button").length, 2);
+      assert.ok(document.querySelector(".contrast-positions + .study-analysis-actions"),
+        "wrapping analysis controls stay below both boards on phones");
+    }
     const first = surrender ? 0 : mask % 2, second = 1 - first;
     const guess = side => answers[mask & (1 << side) ? side : 1 - side];
     await move(first, guess(first));
@@ -417,6 +423,13 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     }
     await until(() => pair.phase === "complete", "pair complete");
     await act(() => new Promise(resolve => setTimeout(resolve, pair.passed ? 1000 : 1600)));
+    for (const [i, b] of boards.entries()) if (b.corrected) {
+      const expected = new Chess(b.fen);
+      expected.move(b.answer);
+      assert.equal(board(i).getAttribute("data-fen"), expected.fen(), "retain correction");
+    }
+    if (mask === 1) assert.equal(document.querySelectorAll(".contrast .study-analysis-actions button").length, 1);
+    assert.equal(document.querySelector(".contrast-positions .feedback"), null);
     assert.equal(finished, false, "both verdicts stay visible during feedback");
     assert.equal(next, 0);
     assert.deepEqual([...document.querySelectorAll(".contrast .feedback p")].map(p => p.textContent),
