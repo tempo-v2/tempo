@@ -167,13 +167,13 @@ export function ContrastExercise({ analysisControls, view, held = false, conceal
       {failure.command && ![400, 404, 409, 422].includes(failure.error.status)
         ? <button disabled={held} onClick={() => send(failure.command)}>Retry comparison</button>
         : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
-    {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
     <div className="contrast-positions">
       {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
         preview={commandInFlight?.id === pair.id && commandInFlight.revision === pair.revision &&
           commandInFlight.side === side && commandInFlight.movement === pair.boards[side].answer}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
     </div>
+    {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
     {blind && pair.practice && <button disabled={held || pending || Boolean(failure)}
       onClick={() => {
         if (window.confirm("Give up? This counts as a miss for this pair. Play the corrections to continue.")) submit({ surrender: true });
