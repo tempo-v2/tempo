@@ -76,7 +76,10 @@ try {
   assert.equal(query("SELECT count(*) AS n FROM authored_openings")[0].n,moves.length);
   const repeated=["g1f3","g8f6","f3g1","f6g8"];
   const long={...save,name:"Long",request:crypto.randomUUID(),route:{...route,moves:Array(1200).fill(repeated).flat()},variations:[]};
-  await post("openings",long);
+  const longSaved = await post("openings",long);
+  const page = await fetch(base+"openings/repertoires/"+longSaved.repertoire.id+"/black/lines?dataset="+dataset);
+  assert.equal(page.status,200,"Browse long repertoire");
+  assert.deepEqual((await page.json())[0].route.moves,long.route.moves);
   assert.equal(query("SELECT max(json_array_length(route,'$.moves')) AS n FROM authored_openings")[0].n,4800);
   console.log("100 MiB openings and final game/puzzle preview passed, 4800 plies saved");
   await stop();
